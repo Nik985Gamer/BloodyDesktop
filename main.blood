@@ -1,0 +1,173 @@
+namespace bloodydesktop
+
+pub const TITLE: str = "BloodyDesktop"
+pub const CELL_W: f32 = 104.0
+pub const CELL_H: f32 = 92.0
+pub const BAR_H: f32 = 44.0
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Ignore
+    Tick
+    Refresh
+    Quit
+    Open(u64)
+    FileManager
+    TaskManager
+}
+
+pub struct State {
+    pub items: Vec<Item> = []
+    pub clock: str = ""
+    pub wallpaper: ui.ImageId = ui.ImageId { raw: 0 }
+}
+
+/// Reads the user's and the public Desktop folders.
+pub fn load_items() -> Vec<Item> needs { Win32, std.sys.Fs } {
+    let items: Vec<Item> = []
+    for which in 0..2u32 {
+        let buf = Vec.filled(4096, 0u8)
+        let n = Win32.desktop_dir(which, mut buf)
+        if n == 0 { continue }
+        let dir = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+        if dir.is_empty() { continue }
+        let entries = std.sys.Fs.list(dir) ?? []
+        for e in entries {
+            if !shown(e.name, e.hidden) { continue }
+            items.push(Item {
+                label: label_of(e.name),
+                path: "$dir\\${e.name}",
+                folder: e.kind == std.sys.FileKind.Dir,
+            })
+        }
+    }
+    items.sort_by(order)
+    items
+}
+
+/// The local time as HH:MM, or empty if the time zone is unknown.
+pub fn clock_text() -> str needs { std.sys.Clock } {
+    let now = std.time.Timestamp { ns: std.time.wall_ns() }
+    let local = try std.time.local(now)
+    match local {
+        .Ok(t) => std.time.format_civil(t, "%H:%M"),
+        .Err(_) => "",
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let screen = v.vp()
+    let back = v.style(ui.Style { bg: .Some(t.bg) })
+    v.stack("root", ui.Box { h: .Fill, style: back }) { mut v =>
+        if !s.wallpaper.is_none() {
+            v.image("wallpaper", screen, s.wallpaper)
+        }
+        v.col("front", ui.Box { h: .Fill }) { mut v =>
+            icons(s, mut v, screen.h - BAR_H - 16.0)
+            v.space()
+            bar(s, mut v)
+        }
+    }
+}
+
+/// Icons fill a column from the top, then start the next one to the right.
+fn icons(s: State, mut v: ui.View<Msg>, height: f32) {
+    let t = ui.Theme.dark()
+    let rows = rows_for(height, CELL_H)
+    let count = s.items.len()
+    let cell = v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.surface), pad: ui.Insets.all(6.0) })
+    v.row("icons", ui.Box { gap: 4.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        for c in 0..((count + rows - 1) / rows) {
+            v.col("column${c}", ui.Box { w: .Hug }) { mut v =>
+                for i in (c * rows)..std.num.min((c + 1) * rows, count) {
+                    let item_box = ui.Box { w: ui.Sizing.fixed(CELL_W), h: ui.Sizing.fixed(CELL_H), gap: 4.0, align: .Center, style: cell }
+                    v.col("item${i}", item_box) { mut v =>
+                        v.on_click(.Open(i))
+                        let glyph = if s.items[i].folder { "📁" } else { "📄" }
+                        let big = v.style(ui.Style { font: ui.Font.sized(34.0, ui.FACE_SEMIBOLD) })
+                        let small = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+                        v.text("glyph", glyph, big)
+                        v.text("label", s.items[i].label, small)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A minimal taskbar, so the computer stays usable without Explorer.
+fn bar(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let bg = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(6.0) })
+    v.row("bar", ui.Box { h: ui.Sizing.fixed(BAR_H), gap: 8.0, align: .Center, style: bg }) { mut v =>
+        v.button("files", "Explorador", .FileManager)
+        v.button("tasks", "Tareas", .TaskManager)
+        v.button("refresh", "Actualizar", .Refresh)
+        v.button("quit", "Salir", .Quit)
+        v.space()
+        v.text("clock", s.clock, ui.StyleId.none())
+    }
+}
+
+fn open(target: str) needs { Win32, std.sys.Stdio } {
+    let bytes = std.bytes.of_str(target)
+    if !Win32.open(bytes) {
+        std.sys.Stdio.eprintln("BloodyDesktop: no se pudo abrir $target")
+    }
+}
+
+/// Decodes the wallpaper at screen size and uploads it to the window.
+fn load_wallpaper(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { Win32, ui.WindowHost } {
+    let w: u32 = 0
+    let h: u32 = 0
+    Win32.screen(mut w, mut h)
+    if w == 0 || h == 0 { return }
+    let pixels = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+    if !Win32.wallpaper(mut pixels, w, h) { return }
+    let _ = r.with_window(ui.app.MAIN) { mut window =>
+        s.wallpaper = window.upload_image(pixels, w.to_u64(), h.to_u64())
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, Win32 } {
+        let state = State { items: load_items(), clock: clock_text() }
+        let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer runner.close()
+        let attached = false
+        loop {
+            let running = runner.next(
+                mut state,
+                { _, mut sh =>
+                    sh.window(ui.app.MAIN, TITLE, 1280.0, 720.0)
+                    sh.on_close(.Ignore)
+                    sh.every("clock", std.time.seconds(1), .Tick)
+                },
+                { _, s, mut v => draw(s, mut v) },
+                { mut s, move msg, mut cmds =>
+                    match msg {
+                        .Ignore => {}
+                        .Tick => s.clock = clock_text()
+                        .Refresh => s.items = load_items()
+                        .Quit => cmds.quit()
+                        .Open(i) => if i < s.items.len() { open(s.items[i].path) }
+                        .FileManager => open("explorer.exe")
+                        .TaskManager => open("taskmgr.exe")
+                    }
+                },
+            )
+            if !running { break }
+            if !attached {
+                if !runner.is_open(ui.app.MAIN) { return 2 }
+                let title = std.bytes.of_str(TITLE)
+                attached = Win32.attach(title)
+                if attached {
+                    load_wallpaper(mut runner, mut state)
+                    runner.invalidate_all()
+                }
+            }
+        }
+        0
+    }
+}

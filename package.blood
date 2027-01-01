@@ -1,0 +1,18 @@
+/// BloodyDesktop: a Windows desktop shell drawn with Blood's `ui`.
+Package {
+    name: "bloodydesktop"
+    entry: "bloodydesktop.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["bd_win_*"]
+        windows: Link {
+            c_sources: ["win/shell.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
+            libs: ["user32", "shell32", "ole32", "windowscodecs", "uuid"]
+        }
+    } }
+}

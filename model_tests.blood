@@ -1,0 +1,29 @@
+namespace bloodydesktop
+
+test "hidden files and desktop.ini stay off the desktop" {
+    assert shown("notas.txt", false)
+    assert !shown("notas.txt", true)
+    assert !shown("Desktop.INI", false)
+}
+
+test "shortcut extensions are dropped from labels" {
+    assert label_of("Juego.lnk") == "Juego"
+    assert label_of("Web.URL") == "Web"
+    assert label_of("foto.png") == "foto.png"
+    assert label_of(".lnk") == ".lnk"
+    assert label_of("año") == "año"
+    assert label_of("ñandú") == "ñandú"
+}
+
+test "folders sort before files" {
+    let folder = Item { label: "zeta", path: "z", folder: true }
+    let file = Item { label: "Alfa", path: "a", folder: false }
+    let other = Item { label: "beta", path: "b", folder: false }
+    assert order(folder, file) == Ordering.Less
+    assert order(file, other) == Ordering.Less
+}
+
+test "a column always holds at least one icon" {
+    assert rows_for(0.0, 100.0) == 1
+    assert rows_for(950.0, 100.0) == 9
+}

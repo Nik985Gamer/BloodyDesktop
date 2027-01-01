@@ -1,0 +1,15 @@
+namespace bloodydesktop
+
+/// The few Win32 calls that `ui` and `std` don't offer, implemented in `win/shell.c`.
+pub extern service Win32 {
+    /// Turns our own window titled `title` into a borderless window kept behind all others.
+    fn attach(title: [u8]) -> bool = "bd_win_attach"
+    /// Size of the primary monitor's work area, in pixels.
+    fn screen(mut w: u32, mut h: u32) = "bd_win_screen"
+    /// Writes a Desktop folder path (0: the user's, 1: the public one) and returns its length.
+    fn desktop_dir(which: u32, mut out: [u8]) -> u32 = "bd_win_desktop_dir"
+    /// Fills `rgba` (w * h * 4 bytes) with the current wallpaper, cropped to cover.
+    fn wallpaper(mut rgba: [u8], w: u32, h: u32) -> bool = "bd_win_wallpaper"
+    /// Opens a file, folder, shortcut or program as Explorer would.
+    fn open(target: [u8]) -> bool = "bd_win_open"
+}

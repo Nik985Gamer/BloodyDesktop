@@ -1,0 +1,45 @@
+/// Pure desktop logic: no window and no Windows needed, so it is tested on any system.
+namespace bloodydesktop
+
+/// One icon on the desktop.
+pub struct Item {
+    pub label: str
+    pub path: str
+    pub folder: bool
+}
+
+/// Whether a directory entry belongs on the desktop.
+pub fn shown(name: str, hidden: bool) -> bool {
+    !hidden && !name.is_empty() && !std.text.eq_ignore_ascii_case(name, "desktop.ini")
+}
+
+/// The name under the icon: shortcuts lose their extension, as in Explorer.
+pub fn label_of(name: str) -> str {
+    let n = name.len()
+    if n > 4 {
+        let end = name.floor_char_boundary(n - 4)
+        if end == n - 4 {
+            let ext = name[end..n]
+            if std.text.eq_ignore_ascii_case(ext, ".lnk") || std.text.eq_ignore_ascii_case(ext, ".url") {
+                return name[0..end].clone()
+            }
+        }
+    }
+    name.clone()
+}
+
+/// Folders first, then by name ignoring ASCII case.
+pub fn order(a: Item, b: Item) -> Ordering {
+    if a.folder != b.folder {
+        return if a.folder { Ordering.Less } else { Ordering.Greater }
+    }
+    let x = std.text.ascii_lower_str(a.label)
+    let y = std.text.ascii_lower_str(b.label)
+    x.cmp(y)
+}
+
+/// Icons per column for a given free height; always at least one.
+pub fn rows_for(height: f32, cell: f32) -> u64 {
+    if !(cell > 0.0) || !(height > cell) { return 1 }
+    (height / cell).to_u64()
+}
