@@ -386,7 +386,7 @@ static bool standard_verb(const wchar_t *verb) {
         L"open", L"opennewwindow", L"opennewprocess", L"explore", L"find", L"runas", L"runasuser",
         L"cut", L"copy", L"paste", L"pastelink", L"delete", L"rename", L"properties", L"link",
         L"openas", L"undo", L"redo", L"refresh", L"copyaspath", L"PreviousVersions", L"pintohome",
-        L"pintostartscreen", L"pintotaskbar", L"taskbarpin", L"NewFolder",
+        L"pintostartscreen", L"pintotaskbar", L"taskbarpin", L"NewFolder", L"opencontaining",
     };
     if (_wcsnicmp(verb, L"Windows.", 8) == 0) return true;
     for (size_t i = 0; i < sizeof list / sizeof *list; i++)

@@ -20,13 +20,14 @@ static bool unwanted(const wchar_t *label) {
     // Whole names only: "Abrir con Code" stays.
     static const wchar_t *names[] = {
         L"Abrir con", L"Open with", L"Abrir en Terminal", L"Open in Terminal",
-        L"Abrir ubicación del archivo", L"Open file location",
     };
     size_t len = wcslen(label);
     while (len && (label[len - 1] == L'.' || label[len - 1] == L'\x2026')) len--;
     for (size_t i = 0; i < sizeof names / sizeof *names; i++)
         if (wcslen(names[i]) == len && _wcsnicmp(label, names[i], len) == 0) return true;
-    return StrStrIW(label, L"favoritos") || StrStrIW(label, L"favorites") || StrStrIW(label, L"Defender") || StrStrIW(label, L"compatibilidad") ||
+    // Windows words it "Abrir la ubicación del archivo" or without "la".
+    return StrStrIW(label, L"ubicación del archivo") || StrStrIW(label, L"file location") ||
+           StrStrIW(label, L"favoritos") || StrStrIW(label, L"favorites") || StrStrIW(label, L"Defender") || StrStrIW(label, L"compatibilidad") ||
            StrStrIW(label, L"compatibility");
 }
 
