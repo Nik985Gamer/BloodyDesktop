@@ -5,8 +5,9 @@
 
 // ---- menu entries and drawing ----------------------------------------------
 
-enum { MENU_CHECKED = 1, MENU_DISABLED = 2, MAX_ENTRIES = 200, EXT_FIRST = 0x1000,
-       EXT_LAST = 0x6FFF, MAX_PATHS = 32000 };
+enum { MENU_CHECKED = 1, MENU_DISABLED = 2, MENU_BAR = 4, MAX_ENTRIES = 300, MAX_BAR = 6,
+       EXT_FIRST = 0x1000, EXT_LAST = 0x6FFF, HANDLER_FIRST = 0x7000, PACKAGED_FIRST = 0x7100,
+       BAR_ID = 0x7F00, MAX_PATHS = 32000, MENU_W = 330, ROW_H = 32, LINE_H = 9, BAR_ROW_H = 54 };
 enum { EXT_NONE, EXT_SELECTION, EXT_BACKGROUND };
 
 // parent: index of the submenu entry this one belongs to, or -1.
@@ -16,13 +17,15 @@ struct entry {
     uint32_t id, flags;
     int parent;
     bool separator, sub;
-    HBITMAP bitmap;                   // an extension's icon, in the helper only
+    HBITMAP bitmap;                   // a program's icon, in the helper only
+    HICON icon;
 };
 
 // What the desktop hands to the helper process, through shared memory.
 struct request {
     POINT point;
     int count, extensions;
+    volatile LONG shown;               // the helper got as far as the menu
     uint32_t result;
     struct entry entries[MAX_ENTRIES];
     wchar_t paths[MAX_PATHS];         // selected files, NUL separated, ended by an empty one
@@ -37,7 +40,17 @@ static POINT menu_point;              // screen position of the next menu
 static IContextMenu2 *native_menu2;   // set in the helper while extensions are loaded
 static IContextMenu3 *native_menu3;
 
+
+// The row of square buttons (cut, copy...) at the end of the menu nearest the pointer.
+static struct entry bar_row, bar_line = { .separator = true };
+static int bar[MAX_BAR], bar_count, bar_cell = -1, bar_index;
+static bool bar_selected;
+static HMENU root_menu;
+static HWND bar_window;
+static HFONT bar_font;
+
 static bool ours(ULONG_PTR data) {
+    if (data == (ULONG_PTR)&bar_row || data == (ULONG_PTR)&bar_line) return true;
     return data >= (ULONG_PTR)entries && data < (ULONG_PTR)(entries + MAX_ENTRIES);
 }
 
@@ -50,8 +63,8 @@ static struct entry *add_entry(uint32_t id, uint32_t flags, int parent) {
 
 static void measure_entry(MEASUREITEMSTRUCT *m) {
     struct entry *e = (struct entry *)m->itemData;
-    m->itemWidth = (UINT)scaled(290);
-    m->itemHeight = (UINT)scaled(e->separator ? 9 : 32);
+    m->itemWidth = (UINT)scaled(MENU_W);
+    m->itemHeight = (UINT)scaled(e == &bar_row ? BAR_ROW_H : e->separator ? LINE_H : ROW_H);
 }
 
 static void glyph_at(HDC dc, wchar_t glyph, RECT r) {
@@ -60,11 +73,44 @@ static void glyph_at(HDC dc, wchar_t glyph, RECT r) {
     SelectObject(dc, old);
 }
 
+static void rounded(HDC dc, RECT r, COLORREF color) {
+    HBRUSH brush = CreateSolidBrush(color);
+    HGDIOBJ old_brush = SelectObject(dc, brush), old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, scaled(8), scaled(8));
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    DeleteObject(brush);
+}
+
+static void draw_bar(HDC dc, RECT r) {
+    SetBkMode(dc, TRANSPARENT);
+    int width = (r.right - r.left - scaled(8)) / (bar_count ? bar_count : 1);
+    for (int i = 0; i < bar_count; i++) {
+        const struct entry *e = &entries[bar[i]];
+        bool off = e->flags & MENU_DISABLED;
+        RECT cell = { r.left + scaled(4) + i * width, r.top + 1, r.left + scaled(4) + (i + 1) * width,
+                      r.bottom - 1 };
+        if (i == bar_cell && !off) rounded(dc, cell, RGB(62, 62, 62));
+        SetTextColor(dc, off ? RGB(110, 110, 110) : RGB(255, 255, 255));
+        RECT top = { cell.left, cell.top + scaled(6), cell.right, cell.top + scaled(28) };
+        glyph_at(dc, e->glyph, top);
+        HGDIOBJ old = SelectObject(dc, bar_font);
+        RECT text = { cell.left, cell.top + scaled(30), cell.right, cell.bottom - scaled(4) };
+        DrawTextW(dc, e->label, -1, &text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, old);
+    }
+}
+
 static void draw_entry(const DRAWITEMSTRUCT *d) {
     const struct entry *e = (const struct entry *)d->itemData;
     HDC dc = d->hDC;
     RECT r = d->rcItem;
     FillRect(dc, &r, menu_brush);
+    if (e == &bar_row) {
+        bar_selected = d->itemState & ODS_SELECTED;
+        draw_bar(dc, r);
+        return;
+    }
     if (e->separator) {
         RECT line = { r.left + scaled(8), (r.top + r.bottom) / 2, r.right - scaled(8),
                       (r.top + r.bottom) / 2 + 1 };
@@ -75,13 +121,8 @@ static void draw_entry(const DRAWITEMSTRUCT *d) {
     }
     bool off = e->flags & MENU_DISABLED;
     if ((d->itemState & ODS_SELECTED) && !off) {
-        HBRUSH hover = CreateSolidBrush(RGB(62, 62, 62));
-        HGDIOBJ old_brush = SelectObject(dc, hover), old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-        RoundRect(dc, r.left + scaled(4), r.top + 1, r.right - scaled(4) + 1, r.bottom, scaled(8),
-                  scaled(8));
-        SelectObject(dc, old_pen);
-        SelectObject(dc, old_brush);
-        DeleteObject(hover);
+        RECT back = { r.left + scaled(4), r.top + 1, r.right - scaled(4), r.bottom - 1 };
+        rounded(dc, back, RGB(62, 62, 62));
     }
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, off ? RGB(120, 120, 120) : RGB(255, 255, 255));
@@ -95,6 +136,9 @@ static void draw_entry(const DRAWITEMSTRUCT *d) {
                    scaled(16), source, 0, 0, size.bmWidth, abs(size.bmHeight), f);
         SelectObject(source, old);
         DeleteDC(source);
+    } else if (e->icon) {
+        DrawIconEx(dc, r.left + scaled(14), (r.top + r.bottom - scaled(16)) / 2, e->icon, scaled(16),
+                   scaled(16), 0, NULL, DI_NORMAL);
     } else if (e->flags & MENU_CHECKED) {
         glyph_at(dc, 0xE73E, icon);
     } else if (e->glyph) {
@@ -125,7 +169,7 @@ static HMENU build_menu(int parent) {
     HMENU menu = CreatePopupMenu();
     for (int i = 0; i < entry_count; i++) {
         struct entry *e = &entries[i];
-        if (e->parent != parent) continue;
+        if (e->parent != parent || (e->flags & MENU_BAR)) continue;
         MENUITEMINFOW info = { .cbSize = sizeof info,
                                .fMask = MIIM_FTYPE | MIIM_ID | MIIM_DATA | MIIM_STATE,
                                .fType = MFT_OWNERDRAW,
@@ -141,24 +185,105 @@ static HMENU build_menu(int parent) {
     return menu;
 }
 
+static int cell_at_point(POINT p) {
+    RECT r;
+    if (!bar_count || !GetMenuItemRect(NULL, root_menu, (UINT)bar_index, &r) || !PtInRect(&r, p))
+        return -1;
+    int width = (r.right - r.left - scaled(8)) / bar_count;
+    int cell = (p.x - r.left - scaled(4)) / (width > 0 ? width : 1);
+    return cell < 0 ? 0 : cell >= bar_count ? bar_count - 1 : cell;
+}
+
+static void show_cell(int cell) {
+    if (cell == bar_cell) return;
+    bar_cell = cell;
+    if (bar_window) InvalidateRect(bar_window, NULL, FALSE);
+}
+
+// Windows menus know only rows, so the buttons inside the row are followed here.
+static LRESULT CALLBACK bar_hook(int code, WPARAM wp, LPARAM lp) {
+    MSG *msg = (MSG *)lp;
+    if (code == MSGF_MENU) {
+        if (msg->message >= WM_MOUSEFIRST && msg->message <= WM_MOUSELAST) {
+            int cell = cell_at_point(msg->pt);
+            if (cell >= 0) bar_window = WindowFromPoint(msg->pt);
+            show_cell(cell);
+            // A disabled button does not close the menu.
+            if (cell >= 0 && msg->message != WM_MOUSEMOVE && (entries[bar[cell]].flags & MENU_DISABLED))
+                return TRUE;
+        } else if (msg->message == WM_KEYDOWN && bar_selected &&
+                   (msg->wParam == VK_LEFT || msg->wParam == VK_RIGHT)) {
+            int step = msg->wParam == VK_LEFT ? -1 : 1;
+            bar_window = msg->hwnd;
+            show_cell(bar_cell < 0 ? 0 : (bar_cell + step + bar_count) % bar_count);
+            return TRUE;
+        }
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
 // Shows the entries as a menu owned by `owner` and returns the chosen id.
 static UINT track(HWND owner) {
     menu_font = make_font(13, L"Segoe UI");
     glyph_font = make_font(15, L"Segoe MDL2 Assets");
+    bar_font = make_font(10, L"Segoe UI");
     menu_brush = CreateSolidBrush(RGB(44, 44, 44));
+
+    bar_count = 0;
+    bar_cell = -1;
+    bar_selected = false;
+    bar_window = NULL;
+    int height = scaled(8);
+    for (int i = 0; i < entry_count; i++) {
+        if (entries[i].flags & MENU_BAR) {
+            if (bar_count < MAX_BAR) bar[bar_count++] = i;
+        } else if (entries[i].parent == -1) {
+            height += scaled(entries[i].separator ? LINE_H : ROW_H);
+        }
+    }
+    if (bar_count) height += scaled(BAR_ROW_H + LINE_H);
+    // Near the bottom of the screen the menu opens upwards, and the buttons go last.
+    MONITORINFO monitor = { .cbSize = sizeof monitor };
+    GetMonitorInfoW(MonitorFromPoint(menu_point, MONITOR_DEFAULTTONEAREST), &monitor);
+    bool upwards = menu_point.y + height > monitor.rcWork.bottom;
+
     HMENU menu = build_menu(-1);
+    root_menu = menu;
+    if (bar_count) {
+        MENUITEMINFOW row = { .cbSize = sizeof row, .fMask = MIIM_FTYPE | MIIM_ID | MIIM_DATA,
+                              .fType = MFT_OWNERDRAW, .wID = BAR_ID,
+                              .dwItemData = (ULONG_PTR)&bar_row };
+        MENUITEMINFOW split = { .cbSize = sizeof split,
+                                .fMask = MIIM_FTYPE | MIIM_DATA | MIIM_STATE,
+                                .fType = MFT_OWNERDRAW, .fState = MFS_DISABLED,
+                                .dwItemData = (ULONG_PTR)&bar_line };
+        bar_index = upwards ? GetMenuItemCount(menu) + 1 : 0;
+        if (upwards) {
+            InsertMenuItemW(menu, (UINT)GetMenuItemCount(menu), TRUE, &split);
+            InsertMenuItemW(menu, (UINT)GetMenuItemCount(menu), TRUE, &row);
+        } else {
+            InsertMenuItemW(menu, 0, TRUE, &row);
+            InsertMenuItemW(menu, 1, TRUE, &split);
+        }
+    }
     MENUINFO look = { .cbSize = sizeof look,
                       .fMask = MIM_BACKGROUND | MIM_STYLE | MIM_APPLYTOSUBMENUS,
                       .dwStyle = MNS_NOCHECK, .hbrBack = menu_brush };
     SetMenuInfo(menu, &look);
     SetForegroundWindow(owner);
-    UINT id = (UINT)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, menu_point.x,
-                                     menu_point.y, owner, NULL);
+    HHOOK hook = bar_count ? SetWindowsHookExW(WH_MSGFILTER, bar_hook, NULL, GetCurrentThreadId())
+                           : NULL;
+    UINT flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | (upwards ? TPM_BOTTOMALIGN : 0);
+    UINT id = (UINT)TrackPopupMenuEx(menu, flags, menu_point.x, menu_point.y, owner, NULL);
+    if (hook) UnhookWindowsHookEx(hook);
     PostMessageW(owner, WM_NULL, 0, 0);
     DestroyMenu(menu);
     DeleteObject(menu_font);
     DeleteObject(glyph_font);
+    DeleteObject(bar_font);
     DeleteObject(menu_brush);
+    if (id == BAR_ID)
+        id = bar_cell >= 0 && !(entries[bar[bar_cell]].flags & MENU_DISABLED) ? entries[bar[bar_cell]].id : 0;
     return id;
 }
 
@@ -270,8 +395,23 @@ static bool standard_submenu(const wchar_t *label) {
     return false;
 }
 
+#include "apps.inc"
+
+// "Editar" says which program it opens.
+static void name_edit(struct entry *e, const wchar_t *file) {
+    wchar_t app[MAX_PATH] = L"", name[60] = L"";
+    DWORD size = MAX_PATH, room = 60;
+    const wchar_t *ext = PathFindExtensionW(file);
+    if (FAILED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, ext, L"edit", app, &size))) return;
+    if (_wcsicmp(PathFindFileNameW(app), L"notepad.exe") == 0)
+        wcscpy(e->label, L"Editar en el Bloc de notas");
+    else if (SUCCEEDED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_FRIENDLYAPPNAME, ext, L"edit", name, &room)))
+        swprintf(e->label, 80, L"Editar en %ls", name);
+}
+
 // Copies the extensions' items of `menu` into our entries, under `parent`.
-static void copy_extensions(IContextMenu *context, HMENU menu, int parent, int level) {
+static void copy_extensions(IContextMenu *context, HMENU menu, int parent, int level,
+                            const wchar_t *file) {
     int count = GetMenuItemCount(menu);
     for (int i = 0; i < count; i++) {
         wchar_t text[80] = L"", verb[64] = L"";
@@ -285,7 +425,7 @@ static void copy_extensions(IContextMenu *context, HMENU menu, int parent, int l
         for (const wchar_t *c = text; *c && *c != L'\t'; c++)
             if (*c != L'&') text[used++] = *c;
         text[used] = L'\0';
-        if (used == 0) continue;
+        if (used == 0 || unwanted(text)) continue;
         if (info.hSubMenu) {
             if (level >= 2 || (level == 0 && standard_submenu(text))) continue;
         } else if (info.wID >= EXT_FIRST && info.wID <= EXT_LAST) {
@@ -299,9 +439,13 @@ static void copy_extensions(IContextMenu *context, HMENU menu, int parent, int l
                                     info.fState & MFS_DISABLED ? MENU_DISABLED : 0, parent);
         if (e == NULL) return;
         wcscpy(e->label, text);
+        if (_wcsicmp(verb, L"edit") == 0) name_edit(e, file);
         e->separator = false;
         // Values up to 11 are Windows' placeholders, not bitmaps.
-        if ((INT_PTR)info.hbmpItem > 11) e->bitmap = info.hbmpItem;
+        if ((INT_PTR)info.hbmpItem > 11) {
+            e->bitmap = info.hbmpItem;
+            fix_alpha(e->bitmap);
+        }
         if (info.hSubMenu) {
             e->sub = true;
             int index = entry_count - 1;
@@ -310,7 +454,7 @@ static void copy_extensions(IContextMenu *context, HMENU menu, int parent, int l
                 IContextMenu3_HandleMenuMsg(native_menu3, WM_INITMENUPOPUP, (WPARAM)info.hSubMenu, i);
             else if (native_menu2)
                 IContextMenu2_HandleMenuMsg(native_menu2, WM_INITMENUPOPUP, (WPARAM)info.hSubMenu, i);
-            copy_extensions(context, info.hSubMenu, index, level + 1);
+            copy_extensions(context, info.hSubMenu, index, level + 1, file);
         }
     }
 }
@@ -381,7 +525,7 @@ static BOOL CALLBACK any_visible(HWND hwnd, LPARAM found) {
 }
 
 // Keeps the helper alive while an extension's command is still working.
-static void linger(void) {
+static void linger(DWORD at_least) {
     DWORD start = GetTickCount();
     for (;;) {
         MSG msg;
@@ -391,7 +535,7 @@ static void linger(void) {
         }
         bool visible = false;
         EnumWindows(any_visible, (LPARAM)&visible);
-        if (!visible && GetTickCount() - start > 5000) return;
+        if (!visible && GetTickCount() - start > at_least) return;
         MsgWaitForMultipleObjects(0, NULL, FALSE, 200, QS_ALLINPUT);
     }
 }
@@ -417,38 +561,85 @@ static void helper_main(const wchar_t *name) {
     memcpy(entries, ask->entries, sizeof(struct entry) * (size_t)entry_count);
     menu_point = ask->point;
 
+    const wchar_t *file = ask->paths;  // the first selected file
+    bool background = ask->extensions == EXT_BACKGROUND;
+    bool single = !background && *file && !file[wcslen(file) + 1];
+    wchar_t desktop[MAX_PATH] = L"";
+    desktop_path(desktop, MAX_PATH);
+    if (single) add_open_with(file);
+
+    // Everything other programs add goes in one submenu.
+    int before = entry_count;
+    add_entry(0, 0, -1);
+    int group = entry_count;
+    struct entry *head = add_entry(0, 0, -1);
+    if (head) {
+        head->separator = false;
+        head->sub = true;
+        head->glyph = 0xE71D;
+        wcscpy(head->label, L"Extensiones de aplicaciones");
+    }
     IContextMenu *context = shell_context(owner, ask->paths, ask->extensions);
     HMENU native = CreatePopupMenu();
-    if (context && SUCCEEDED(IContextMenu_QueryContextMenu(context, native, 0, EXT_FIRST, EXT_LAST,
-                                                           CMF_NORMAL))) {
+    if (head && context &&
+        SUCCEEDED(IContextMenu_QueryContextMenu(context, native, 0, EXT_FIRST, EXT_LAST, CMF_NORMAL))) {
         IContextMenu_QueryInterface(context, &IID_IContextMenu2, (void **)&native_menu2);
         IContextMenu_QueryInterface(context, &IID_IContextMenu3, (void **)&native_menu3);
-        int before = entry_count;
-        add_entry(0, 0, -1);
-        copy_extensions(context, native, -1, 0);
-        if (entry_count == before + 1) entry_count = before;  // nothing to separate
+        copy_extensions(context, native, group, 0, background ? desktop : file);
     }
+    // The selection as shell items, for the commands of packaged apps.
+    IShellItemArray *items = NULL;
+    PIDLIST_ABSOLUTE ids[64];
+    UINT n = 0;
+    for (const wchar_t *path = background ? desktop : file; *path && n < 64; path += wcslen(path) + 1) {
+        if (SUCCEEDED(SHParseDisplayName(path, NULL, &ids[n], 0, NULL))) n++;
+        if (background) break;
+    }
+    if (n) SHCreateShellItemArrayFromIDLists(n, (PCIDLIST_ABSOLUTE_ARRAY)ids, &items);
+    if (head && items) add_packaged(items, file, background, group);
+    if (entry_count == group + 1) entry_count = before;  // nothing to show
+
+    InterlockedExchange(&ask->shown, 1);
     ShowWindow(owner, SW_SHOW);  // it has no size; Windows needs it to close the menu properly
     UINT id = track(owner);
     ShowWindow(owner, SW_HIDE);
-    ask->result = id < EXT_FIRST ? id : 0;
+    bool share = id == CMD_SHARE;
+    ask->result = id < EXT_FIRST && !share ? id : 0;
     SetEvent(done);  // the desktop carries on
-    if (id >= EXT_FIRST && context) {
-        wchar_t desktop[MAX_PATH] = L"";
+
+    DWORD wait = 5000;
+    if (share || (id >= EXT_FIRST && id <= EXT_LAST)) {
         char desktop_a[MAX_PATH] = "";
-        desktop_path(desktop, MAX_PATH);
         WideCharToMultiByte(CP_ACP, 0, desktop, -1, desktop_a, MAX_PATH, NULL, NULL);
         CMINVOKECOMMANDINFOEX call = { .cbSize = sizeof call,
                                        .fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
                                        .hwnd = owner,
-                                       .lpVerb = MAKEINTRESOURCEA(id - EXT_FIRST),
-                                       .lpVerbW = MAKEINTRESOURCEW(id - EXT_FIRST),
+                                       .lpVerb = share ? "Windows.ModernShare"
+                                                       : MAKEINTRESOURCEA(id - EXT_FIRST),
+                                       .lpVerbW = share ? L"Windows.ModernShare"
+                                                        : MAKEINTRESOURCEW(id - EXT_FIRST),
                                        .lpDirectory = desktop_a, .lpDirectoryW = desktop,
                                        .nShow = SW_SHOWNORMAL, .ptInvoke = menu_point };
-        IContextMenu_InvokeCommand(context, (CMINVOKECOMMANDINFO *)&call);
-        linger();
-        OleFlushClipboard();  // keep what an extension copied after we exit
+        if (share) {
+            ShowWindow(owner, SW_SHOW);
+            SetForegroundWindow(owner);
+            wait = 120000;  // the share panel reads the files from this process
+        }
+        if (!context || FAILED(IContextMenu_InvokeCommand(context, (CMINVOKECOMMANDINFO *)&call))) {
+            if (share)
+                MessageBoxW(owner, L"Windows no permitió abrir el panel de compartir.",
+                            L"BloodyDesktop", MB_OK);
+        }
+        ShowWindow(owner, SW_HIDE);
+    } else if (id >= HANDLER_FIRST && id < PACKAGED_FIRST) {
+        open_with((int)(id - HANDLER_FIRST), file);
+    } else if (id >= PACKAGED_FIRST && id < PACKAGED_FIRST + (UINT)command_count) {
+        IExplorerCommand_Invoke(commands[id - PACKAGED_FIRST], items, NULL);
+    } else {
+        return;
     }
+    linger(wait);
+    OleFlushClipboard();  // keep what an extension copied after we exit
 }
 
 // Starts the helper and waits for its answer, still painting the desktop meanwhile.
@@ -467,6 +658,8 @@ static UINT ask_helper(int extensions) {
         ask->point = menu_point;
         ask->extensions = extensions;
         ask->count = entry_count;
+        ask->shown = 0;
+        ask->result = 0;
         memcpy(ask->entries, entries, sizeof(struct entry) * (size_t)entry_count);
         size_t used = 0;
         for (int i = 0; i < icon_count; i++) {
@@ -485,12 +678,21 @@ static UINT ask_helper(int extensions) {
             started = true;
             AllowSetForegroundWindow(process.dwProcessId);
             HANDLE wait[2] = { done, process.hProcess };
-            while (MsgWaitForMultipleObjects(2, wait, FALSE, INFINITE, QS_ALLINPUT) ==
-                   WAIT_OBJECT_0 + 2) {
+            DWORD begun = GetTickCount();
+            for (;;) {
+                DWORD got = MsgWaitForMultipleObjects(2, wait, FALSE, 500, QS_ALLINPUT);
+                if (got == WAIT_OBJECT_0) break;  // answered
                 MSG msg;
                 while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                }
+                // A faulty extension must not take the menu with it.
+                bool stuck = !ask->shown && GetTickCount() - begun > 10000;
+                if (stuck) TerminateProcess(process.hProcess, 1);
+                if (stuck || got == WAIT_OBJECT_0 + 1 || got == WAIT_FAILED) {
+                    started = WaitForSingleObject(done, 0) == WAIT_OBJECT_0;
+                    break;
                 }
             }
             result = ask->result;
@@ -600,13 +802,15 @@ static void make_link(const wchar_t *target, const wchar_t *file) {
     IShellLinkW_Release(link);
 }
 
-static void paste(bool as_link) {
+static void paste(bool as_link, const wchar_t *into) {
     IDataObject *data = NULL;
     if (FAILED(OleGetClipboard(&data))) return;
     wchar_t desktop[MAX_PATH], source[MAX_PATH];
     STGMEDIUM files = { 0 };
     UINT count = clipboard_files(data, &files);
-    if (count > 0 && desktop_path(desktop, MAX_PATH)) {
+    if (into ? wcslen(into) >= MAX_PATH : !desktop_path(desktop, MAX_PATH)) count = 0;
+    else if (into) wcscpy(desktop, into);  // the destination
+    if (count > 0) {
         if (as_link) {
             for (UINT i = 0; i < count; i++) {
                 if (!DragQueryFileW((HDROP)files.hGlobal, i, source, MAX_PATH)) continue;
@@ -754,8 +958,9 @@ void bd_win_command(uint32_t id) {
     const wchar_t *path = first >= 0 ? icons[first].path : NULL;
     wchar_t desktop[MAX_PATH], args[MAX_PATH + 8];
     switch (id) {
-    case CMD_PASTE: paste(false); break;
-    case CMD_PASTE_LINK: paste(true); break;
+    case CMD_PASTE: paste(false, NULL); break;
+    case CMD_PASTE_INTO: if (path) paste(false, path); break;
+    case CMD_PASTE_LINK: paste(true, NULL); break;
     case CMD_TERMINAL:
         if (desktop_path(desktop, MAX_PATH)) {
             swprintf(args, MAX_PATH + 8, L"-d \"%ls\"", desktop);
@@ -788,7 +993,7 @@ void bd_win_command(uint32_t id) {
     }
     }
     // Show the result at once instead of waiting for Windows' notification.
-    if (id == CMD_PASTE || id == CMD_PASTE_LINK || id == CMD_DELETE || id == CMD_DELETE_FOREVER ||
+    if (id == CMD_PASTE || id == CMD_PASTE_INTO || id == CMD_PASTE_LINK || id == CMD_DELETE || id == CMD_DELETE_FOREVER ||
         id == CMD_EMPTY_BIN)
         push(EV_LAYOUT, 0, 0);
     if (id != CMD_CUT && id != CMD_COPY && id != CMD_COPY_PATH) trim_soon();

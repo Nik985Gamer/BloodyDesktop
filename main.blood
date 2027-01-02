@@ -337,7 +337,7 @@ fn open(target: str) needs { Win32, std.sys.Stdio } {
 /// Runs a menu command. `target` is the icon it was chosen on; `at` is where the menu opened.
 fn run_command(mut d: Desktop, id: u32, target: u64, at: Cell, files: Files) needs { Win32, std.sys.Fs, std.sys.Stdio } {
     let s = d.settings
-    if id == VIEW_LARGE { change_view(mut d, Settings { icon: 96, ..s }, files) }
+    if id == VIEW_LARGE { change_view(mut d, Settings { icon: 86, ..s }, files) }
     if id == VIEW_MEDIUM { change_view(mut d, Settings { icon: 48, ..s }, files) }
     if id == VIEW_SMALL { change_view(mut d, Settings { icon: 32, ..s }, files) }
     if id == AUTO_ARRANGE {
@@ -362,11 +362,24 @@ fn run_command(mut d: Desktop, id: u32, target: u64, at: Cell, files: Files) nee
     }
     if id == RENAME && target < d.items.len() { Win32.rename_begin(target.to_u32()) }
     // The rest is Windows' own work on the selection.
-    if id == PASTE || id == PASTE_LINK || id == TERMINAL || id == EMPTY_BIN
+    if id == PASTE || id == PASTE_INTO || id == PASTE_LINK || id == TERMINAL || id == EMPTY_BIN
         || id == OPEN_WITH || id == RUN_AS_ADMIN || id == OPEN_LOCATION || id == CUT || id == COPY
         || id == DELETE || id == DELETE_FOREVER || id == COMPRESS || id == COPY_PATH || id == PROPERTIES {
         Win32.command(id)
     }
+}
+
+/// The menu of the selected files. Paste needs one folder; sharing needs only files.
+fn selection_menu(items: [Item], target: u64) -> u32 needs { Win32 } {
+    let count: u64 = 0
+    let only_files = true
+    for i in 0..items.len {
+        if !Win32.selected(i.to_u32()) { continue }
+        count += 1
+        if items[i].folder || items[i].special { only_files = false }
+    }
+    let folder = target < items.len && items[target].folder && count == 1
+    item_menu(Allowed { paste: folder && Win32.can_paste(), share: only_files })
 }
 
 /// `%APPDATA%\BloodyDesktop`, creating the folder.
@@ -410,7 +423,7 @@ pub fn main() -> u8 {
                 } else if target < d.items.len() && d.items[target].special {
                     special_menu(d.items[target].path.contains("645FF040"))
                 } else {
-                    item_menu()
+                    selection_menu(d.items.view_of(), target)
                 }
                 run_command(mut d, id, target, at, files)
             } else if event == EV_COMMAND {

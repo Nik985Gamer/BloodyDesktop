@@ -210,7 +210,8 @@ pub fn parse_settings(text: str) -> Settings {
         let on = parts[1] == "1"
         if parts[0] == "icon" {
             let n = std.num.parse_u64(parts[1]) ?? 48
-            if n == 32 || n == 48 || n == 96 { s.icon = n.to_u32() }
+            if n == 32 || n == 48 || n == 86 { s.icon = n.to_u32() }
+            if n == 96 { s.icon = 86 } // the large size of earlier versions
         }
         if parts[0] == "auto" { s.auto_arrange = on }
         if parts[0] == "align" { s.align = on }

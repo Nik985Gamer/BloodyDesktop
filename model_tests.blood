@@ -87,7 +87,7 @@ test "positions survive saving and loading" {
 }
 
 test "view settings survive saving and loading" {
-    let s = Settings { icon: 96, auto_arrange: true, align: false, show_icons: false }
+    let s = Settings { icon: 86, auto_arrange: true, align: false, show_icons: false }
     assert parse_settings(format_settings(s)) == s
     assert parse_settings("icon=7\nbasura") == Settings {}
 }

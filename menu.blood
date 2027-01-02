@@ -15,6 +15,7 @@ const SORT_DATE: u32 = 13
 const REFRESH: u32 = 20
 const PASTE: u32 = 21
 const PASTE_LINK: u32 = 22
+const PASTE_INTO: u32 = 23
 const NEW_FOLDER: u32 = 30
 const NEW_SHORTCUT: u32 = 31
 const NEW_TEXT: u32 = 32
@@ -35,6 +36,7 @@ const COPY_PATH: u32 = 59
 const PROPERTIES: u32 = 60
 const DELETE_FOREVER: u32 = 62
 const EMPTY_BIN: u32 = 63
+const SHARE: u32 = 64
 const COPY_LAYOUT: u32 = 7
 
 // Which of other programs' menu entries to add, as numbered in `win/menu.inc`.
@@ -45,6 +47,7 @@ const EXT_BACKGROUND: u32 = 2
 // Item flags.
 const CHECKED: u32 = 1
 const DISABLED: u32 = 2
+const BAR: u32 = 4  // a square button in the row at the top or bottom
 
 fn item(id: u32, label: str, hint: str, glyph: u32, flags: u32) needs { Win32 } {
     let l = std.bytes.of_str(label)
@@ -64,7 +67,7 @@ fn background_menu(s: Settings, can_paste: bool) -> u32 needs { Win32 } {
     let paste: u32 = if can_paste { 0 } else { DISABLED }
     Win32.menu_begin()
     submenu("Ver", 0xE8A9)
-    item(VIEW_LARGE, "Iconos grandes", "", 0, checked(s.icon == 96))
+    item(VIEW_LARGE, "Iconos grandes", "", 0, checked(s.icon == 86))
     item(VIEW_MEDIUM, "Iconos medianos", "", 0, checked(s.icon == 48))
     item(VIEW_SMALL, "Iconos pequeños", "", 0, checked(s.icon == 32))
     Win32.menu_separator()
@@ -98,14 +101,24 @@ fn background_menu(s: Settings, can_paste: bool) -> u32 needs { Win32 } {
     Win32.menu_show(EXT_BACKGROUND)
 }
 
+/// Which buttons of the selection's menu work.
+@derive(Copy)
+struct Allowed {
+    paste: bool
+    share: bool
+}
+
 /// Shows the menu for the selected icons and returns the chosen command, or 0.
-fn item_menu() -> u32 needs { Win32 } {
+fn item_menu(can: Allowed) -> u32 needs { Win32 } {
+    let paste: u32 = if can.paste { BAR } else { BAR | DISABLED }
+    let share: u32 = if can.share { BAR } else { BAR | DISABLED }
     Win32.menu_begin()
-    item(CUT, "Cortar", "Ctrl+X", 0xE8C6, 0)
-    item(COPY, "Copiar", "Ctrl+C", 0xE8C8, 0)
-    item(RENAME, "Cambiar nombre", "F2", 0xE8AC, 0)
-    item(DELETE, "Eliminar", "Supr", 0xE74D, 0)
-    Win32.menu_separator()
+    item(CUT, "Cortar", "", 0xE8C6, BAR)
+    item(COPY, "Copiar", "", 0xE8C8, BAR)
+    item(PASTE_INTO, "Pegar", "", 0xE77F, paste)
+    item(RENAME, "Renombrar", "", 0xE8AC, BAR)
+    item(SHARE, "Compartir", "", 0xE72D, share)
+    item(DELETE, "Eliminar", "", 0xE74D, BAR)
     item(OPEN, "Abrir", "Entrar", 0xE8E5, 0)
     item(OPEN_WITH, "Abrir con...", "", 0xE7AC, 0)
     item(RUN_AS_ADMIN, "Ejecutar como administrador", "", 0xEA18, 0)

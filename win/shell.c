@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -20,10 +21,10 @@
 
 enum { EV_QUIT, EV_OPEN, EV_DROP, EV_BUTTON, EV_LAYOUT, EV_MENU, EV_RENAMED, EV_COMMAND };
 // Command ids, as numbered in menu.blood.
-enum { CMD_REFRESH = 20, CMD_PASTE = 21, CMD_PASTE_LINK = 22, CMD_TERMINAL = 42,
+enum { CMD_REFRESH = 20, CMD_PASTE = 21, CMD_PASTE_LINK = 22, CMD_PASTE_INTO = 23, CMD_TERMINAL = 42,
        CMD_OPEN_WITH = 51, CMD_RUN_AS_ADMIN = 52, CMD_OPEN_LOCATION = 53,
        CMD_CUT = 54, CMD_COPY = 55, CMD_RENAME = 56, CMD_DELETE = 57, CMD_COMPRESS = 58,
-       CMD_COPY_PATH = 59, CMD_PROPERTIES = 60, CMD_DELETE_FOREVER = 62, CMD_EMPTY_BIN = 63 };
+       CMD_COPY_PATH = 59, CMD_PROPERTIES = 60, CMD_DELETE_FOREVER = 62, CMD_EMPTY_BIN = 63, CMD_SHARE = 64 };
 enum { WM_FILES_CHANGED = WM_APP + 1, WM_RENAME_DONE = WM_APP + 2, RELOAD_TIMER = 3, TRIM_TIMER = 4 };
 enum { IDLE_TIMER = 1, CLOCK_TIMER = 2, BAR_H = 40, BUTTONS = 4, MAX_EVENTS = 16 };
 enum { TILE_W = 320, TILE_H = 192 };  // the only paint buffer, whatever is repainted
@@ -341,6 +342,36 @@ static void trim_memory(void) {
     CoFreeUnusedLibraries();
     HeapCompact(GetProcessHeap(), 0);
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
+// Icons are drawn as premultiplied alpha. Some come without it (bright speckles) or with
+// no alpha at all, so they are put right here.
+static void fix_alpha(HBITMAP image) {
+    BITMAP b;
+    if (!image || !GetObjectW(image, sizeof b, &b) || b.bmBitsPixel != 32 || b.bmWidth <= 0 ||
+        b.bmWidth > 512 || abs(b.bmHeight) > 512)
+        return;
+    int w = b.bmWidth, h = abs(b.bmHeight);
+    BITMAPINFO info = { .bmiHeader = { sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB, 0, 0, 0, 0, 0 } };
+    uint8_t *pixels = malloc((size_t)w * h * 4);
+    HDC dc = GetDC(NULL);
+    if (pixels && GetDIBits(dc, image, 0, (UINT)h, pixels, &info, DIB_RGB_COLORS) == h) {
+        bool any_alpha = false, straight = false;
+        for (uint8_t *p = pixels, *end = pixels + (size_t)w * h * 4; p < end; p += 4) {
+            if (p[3]) any_alpha = true;
+            if (p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) straight = true;
+        }
+        if (straight) {
+            for (uint8_t *p = pixels, *end = pixels + (size_t)w * h * 4; p < end; p += 4) {
+                if (!any_alpha) p[3] = 255;
+                else
+                    for (int k = 0; k < 3; k++) p[k] = (uint8_t)((p[k] * p[3] + 127) / 255);
+            }
+            SetDIBits(dc, image, 0, (UINT)h, pixels, &info, DIB_RGB_COLORS);
+        }
+    }
+    ReleaseDC(NULL, dc);
+    free(pixels);
 }
 
 #include "menu.inc"
@@ -843,6 +874,7 @@ static HBITMAP load_icon(const wchar_t *path) {
     SIZE size = { icon_px, icon_px };
     if (FAILED(IShellItemImageFactory_GetImage(item, size, SIIGBF_ICONONLY, &image))) image = NULL;
     IShellItemImageFactory_Release(item);
+    fix_alpha(image);
     return image;
 }
 
