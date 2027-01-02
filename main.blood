@@ -362,7 +362,7 @@ fn run_command(mut d: Desktop, id: u32, target: u64, at: Cell, files: Files) nee
     }
     if id == RENAME && target < d.items.len() { Win32.rename_begin(target.to_u32()) }
     // The rest is Windows' own work on the selection.
-    if id == PASTE || id == PASTE_INTO || id == PASTE_LINK || id == TERMINAL || id == EMPTY_BIN
+    if id == PASTE || id == PASTE_INTO || id == TERMINAL || id == EMPTY_BIN
         || id == OPEN_WITH || id == RUN_AS_ADMIN || id == OPEN_LOCATION || id == CUT || id == COPY
         || id == DELETE || id == DELETE_FOREVER || id == COMPRESS || id == COPY_PATH || id == PROPERTIES {
         Win32.command(id)

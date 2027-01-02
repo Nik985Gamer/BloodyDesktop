@@ -7,7 +7,7 @@
 
 enum { MENU_CHECKED = 1, MENU_DISABLED = 2, MENU_BAR = 4, MAX_ENTRIES = 300, MAX_BAR = 6,
        EXT_FIRST = 0x1000, EXT_LAST = 0x6FFF, HANDLER_FIRST = 0x7000, PACKAGED_FIRST = 0x7100,
-       BAR_ID = 0x7F00, MAX_PATHS = 32000, MENU_W = 330, ROW_H = 32, LINE_H = 9, BAR_ROW_H = 54 };
+       BAR_ID = 0x7F00, HIDDEN = -2, MAX_PATHS = 32000, MENU_W = 330, ROW_H = 32, LINE_H = 9, BAR_ROW_H = 54 };
 enum { EXT_NONE, EXT_SELECTION, EXT_BACKGROUND };
 
 // parent: index of the submenu entry this one belongs to, or -1.
@@ -82,9 +82,15 @@ static void rounded(HDC dc, RECT r, COLORREF color) {
     DeleteObject(brush);
 }
 
+// Buttons share the row; only a few of them keep the size of a sixth instead of stretching.
+static int cell_width(RECT r) {
+    int width = (r.right - r.left - scaled(8)) / (bar_count < 4 ? MAX_BAR : bar_count);
+    return width > 0 ? width : 1;
+}
+
 static void draw_bar(HDC dc, RECT r) {
     SetBkMode(dc, TRANSPARENT);
-    int width = (r.right - r.left - scaled(8)) / (bar_count ? bar_count : 1);
+    int width = cell_width(r);
     for (int i = 0; i < bar_count; i++) {
         const struct entry *e = &entries[bar[i]];
         bool off = e->flags & MENU_DISABLED;
@@ -189,9 +195,8 @@ static int cell_at_point(POINT p) {
     RECT r;
     if (!bar_count || !GetMenuItemRect(NULL, root_menu, (UINT)bar_index, &r) || !PtInRect(&r, p))
         return -1;
-    int width = (r.right - r.left - scaled(8)) / bar_count;
-    int cell = (p.x - r.left - scaled(4)) / (width > 0 ? width : 1);
-    return cell < 0 ? 0 : cell >= bar_count ? bar_count - 1 : cell;
+    int cell = (p.x - r.left - scaled(4)) / cell_width(r);
+    return cell < 0 || cell >= bar_count ? -1 : cell;
 }
 
 static void show_cell(int cell) {
@@ -566,7 +571,7 @@ static void helper_main(const wchar_t *name) {
     bool single = !background && *file && !file[wcslen(file) + 1];
     wchar_t desktop[MAX_PATH] = L"";
     desktop_path(desktop, MAX_PATH);
-    if (single) add_open_with(file);
+    add_open_with(single ? file : NULL);
 
     // Everything other programs add goes in one submenu.
     int before = entry_count;
@@ -788,21 +793,7 @@ static UINT clipboard_files(IDataObject *data, STGMEDIUM *medium) {
     return DragQueryFileW((HDROP)medium->hGlobal, 0xFFFFFFFF, NULL, 0);
 }
 
-static void make_link(const wchar_t *target, const wchar_t *file) {
-    IShellLinkW *link = NULL;
-    IPersistFile *saver = NULL;
-    if (FAILED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW,
-                                (void **)&link)))
-        return;
-    IShellLinkW_SetPath(link, target);
-    if (SUCCEEDED(IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&saver))) {
-        IPersistFile_Save(saver, file, TRUE);
-        IPersistFile_Release(saver);
-    }
-    IShellLinkW_Release(link);
-}
-
-static void paste(bool as_link, const wchar_t *into) {
+static void paste(const wchar_t *into) {
     IDataObject *data = NULL;
     if (FAILED(OleGetClipboard(&data))) return;
     wchar_t desktop[MAX_PATH], source[MAX_PATH];
@@ -811,49 +802,38 @@ static void paste(bool as_link, const wchar_t *into) {
     if (into ? wcslen(into) >= MAX_PATH : !desktop_path(desktop, MAX_PATH)) count = 0;
     else if (into) wcscpy(desktop, into);  // the destination
     if (count > 0) {
-        if (as_link) {
-            for (UINT i = 0; i < count; i++) {
-                if (!DragQueryFileW((HDROP)files.hGlobal, i, source, MAX_PATH)) continue;
-                const wchar_t *name = wcsrchr(source, L'\\');
-                wchar_t file[MAX_PATH];
-                name = name ? name + 1 : source;
-                if (swprintf(file, MAX_PATH, L"%ls\\%ls - Acceso directo.lnk", desktop, name) > 0)
-                    make_link(source, file);
-            }
-        } else {
-            DWORD effect = DROPEFFECT_COPY;
-            FORMATETC format = { drop_effect_format(), NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
-            STGMEDIUM medium = { 0 };
-            if (SUCCEEDED(IDataObject_GetData(data, &format, &medium))) {
-                DWORD *value = GlobalLock(medium.hGlobal);
-                if (value) effect = *value;
-                GlobalUnlock(medium.hGlobal);
-                ReleaseStgMedium(&medium);
-            }
-            bool move = effect & DROPEFFECT_MOVE;
-            // A copy pasted where it came from gets a new name instead of asking.
-            DWORD flags = FOF_ALLOWUNDO;
-            if (!move && DragQueryFileW((HDROP)files.hGlobal, 0, source, MAX_PATH)) {
-                wchar_t *cut = wcsrchr(source, L'\\');
-                if (cut) *cut = L'\0';
-                if (_wcsicmp(source, desktop) == 0) flags |= FOF_RENAMEONCOLLISION;
-            }
-            IShellItem *folder = NULL;
-            IFileOperation *op = file_operation(flags);
-            if (op && SUCCEEDED(SHCreateItemFromParsingName(desktop, NULL, &IID_IShellItem,
-                                                            (void **)&folder))) {
-                HRESULT queued_ok = move
-                    ? IFileOperation_MoveItems(op, (IUnknown *)data, folder)
-                    : IFileOperation_CopyItems(op, (IUnknown *)data, folder);
-                if (SUCCEEDED(queued_ok)) IFileOperation_PerformOperations(op);
-                if (move && OpenClipboard(window)) {
-                    EmptyClipboard();
-                    CloseClipboard();
-                }
-            }
-            if (folder) IShellItem_Release(folder);
-            if (op) IFileOperation_Release(op);
+        DWORD effect = DROPEFFECT_COPY;
+        FORMATETC format = { drop_effect_format(), NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        STGMEDIUM medium = { 0 };
+        if (SUCCEEDED(IDataObject_GetData(data, &format, &medium))) {
+            DWORD *value = GlobalLock(medium.hGlobal);
+            if (value) effect = *value;
+            GlobalUnlock(medium.hGlobal);
+            ReleaseStgMedium(&medium);
         }
+        bool move = effect & DROPEFFECT_MOVE;
+        // A copy pasted where it came from gets a new name instead of asking.
+        DWORD flags = FOF_ALLOWUNDO;
+        if (!move && DragQueryFileW((HDROP)files.hGlobal, 0, source, MAX_PATH)) {
+            wchar_t *cut = wcsrchr(source, L'\\');
+            if (cut) *cut = L'\0';
+            if (_wcsicmp(source, desktop) == 0) flags |= FOF_RENAMEONCOLLISION;
+        }
+        IShellItem *folder = NULL;
+        IFileOperation *op = file_operation(flags);
+        if (op && SUCCEEDED(SHCreateItemFromParsingName(desktop, NULL, &IID_IShellItem,
+                                                        (void **)&folder))) {
+            HRESULT queued_ok = move
+                ? IFileOperation_MoveItems(op, (IUnknown *)data, folder)
+                : IFileOperation_CopyItems(op, (IUnknown *)data, folder);
+            if (SUCCEEDED(queued_ok)) IFileOperation_PerformOperations(op);
+            if (move && OpenClipboard(window)) {
+                EmptyClipboard();
+                CloseClipboard();
+            }
+        }
+        if (folder) IShellItem_Release(folder);
+        if (op) IFileOperation_Release(op);
     }
     if (files.tymed) ReleaseStgMedium(&files);
     IDataObject_Release(data);
@@ -958,9 +938,8 @@ void bd_win_command(uint32_t id) {
     const wchar_t *path = first >= 0 ? icons[first].path : NULL;
     wchar_t desktop[MAX_PATH], args[MAX_PATH + 8];
     switch (id) {
-    case CMD_PASTE: paste(false, NULL); break;
-    case CMD_PASTE_INTO: if (path) paste(false, path); break;
-    case CMD_PASTE_LINK: paste(true, NULL); break;
+    case CMD_PASTE: paste(NULL); break;
+    case CMD_PASTE_INTO: if (path) paste(path); break;
     case CMD_TERMINAL:
         if (desktop_path(desktop, MAX_PATH)) {
             swprintf(args, MAX_PATH + 8, L"-d \"%ls\"", desktop);
@@ -993,7 +972,7 @@ void bd_win_command(uint32_t id) {
     }
     }
     // Show the result at once instead of waiting for Windows' notification.
-    if (id == CMD_PASTE || id == CMD_PASTE_INTO || id == CMD_PASTE_LINK || id == CMD_DELETE || id == CMD_DELETE_FOREVER ||
+    if (id == CMD_PASTE || id == CMD_PASTE_INTO || id == CMD_DELETE || id == CMD_DELETE_FOREVER ||
         id == CMD_EMPTY_BIN)
         push(EV_LAYOUT, 0, 0);
     if (id != CMD_CUT && id != CMD_COPY && id != CMD_COPY_PATH) trim_soon();

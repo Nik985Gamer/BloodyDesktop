@@ -7,9 +7,18 @@ static IAssocHandler *handlers[MAX_HANDLERS];
 static IExplorerCommand *commands[MAX_COMMANDS];
 static int handler_count, command_count;
 
-// Commands nobody asked for on a desktop.
+// Commands nobody asked for, or that the menu already has.
 static bool unwanted(const wchar_t *label) {
-    return StrStrIW(label, L"Defender") || StrStrIW(label, L"compatibilidad") ||
+    // Whole names only: "Abrir con Code" stays.
+    static const wchar_t *names[] = {
+        L"Abrir con", L"Open with", L"Abrir en Terminal", L"Open in Terminal",
+        L"Abrir ubicación del archivo", L"Open file location",
+    };
+    size_t len = wcslen(label);
+    while (len && (label[len - 1] == L'.' || label[len - 1] == L'\x2026')) len--;
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+        if (wcslen(names[i]) == len && _wcsnicmp(label, names[i], len) == 0) return true;
+    return StrStrIW(label, L"favoritos") || StrStrIW(label, L"favorites") || StrStrIW(label, L"Defender") || StrStrIW(label, L"compatibilidad") ||
            StrStrIW(label, L"compatibility");
 }
 
@@ -46,13 +55,18 @@ static void entry_icon(struct entry *e, const wchar_t *file, int index) {
 // ---- "Abrir con" -----------------------------------------------------------
 
 // Turns the plain "Abrir con..." entry into the list Windows recommends for this type.
+// With nothing to list (several files, a folder, a shortcut...) the entry is hidden.
 static void add_open_with(const wchar_t *file) {
     int at = -1;
     for (int i = 0; i < entry_count; i++)
         if (entries[i].id == CMD_OPEN_WITH) at = i;
+    if (at < 0) return;
+    int parent = entries[at].parent;
+    entries[at].parent = HIDDEN;  // until there is something to offer
+    if (file == NULL) return;
     const wchar_t *ext = PathFindExtensionW(file);
     DWORD attributes = GetFileAttributesW(file);
-    if (at < 0 || !*ext || _wcsicmp(ext, L".lnk") == 0 || _wcsicmp(ext, L".exe") == 0 ||
+    if (!*ext || _wcsicmp(ext, L".lnk") == 0 || _wcsicmp(ext, L".exe") == 0 ||
         attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY))
         return;
     IEnumAssocHandlers *list = NULL;
@@ -78,6 +92,7 @@ static void add_open_with(const wchar_t *file) {
     }
     IEnumAssocHandlers_Release(list);
     if (handler_count == 0) return;
+    entries[at].parent = parent;
     add_entry(0, 0, at);
     struct entry *other = add_entry(CMD_OPEN_WITH, 0, at);
     if (other) wcscpy(other->label, L"Elegir otra aplicación...");

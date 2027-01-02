@@ -14,7 +14,6 @@ const SORT_TYPE: u32 = 12
 const SORT_DATE: u32 = 13
 const REFRESH: u32 = 20
 const PASTE: u32 = 21
-const PASTE_LINK: u32 = 22
 const PASTE_INTO: u32 = 23
 const NEW_FOLDER: u32 = 30
 const NEW_SHORTCUT: u32 = 31
@@ -64,8 +63,8 @@ fn checked(on: bool) -> u32 { if on { CHECKED } else { 0 } }
 
 /// Shows the menu for the empty desktop and returns the chosen command, or 0.
 fn background_menu(s: Settings, can_paste: bool) -> u32 needs { Win32 } {
-    let paste: u32 = if can_paste { 0 } else { DISABLED }
     Win32.menu_begin()
+    if can_paste { item(PASTE, "Pegar", "", 0xE77F, BAR) }
     submenu("Ver", 0xE8A9)
     item(VIEW_LARGE, "Iconos grandes", "", 0, checked(s.icon == 86))
     item(VIEW_MEDIUM, "Iconos medianos", "", 0, checked(s.icon == 48))
@@ -84,9 +83,6 @@ fn background_menu(s: Settings, can_paste: bool) -> u32 needs { Win32 } {
     item(SORT_DATE, "Fecha de modificación", "", 0, 0)
     Win32.menu_close()
     item(REFRESH, "Actualizar", "F5", 0xE72C, 0)
-    Win32.menu_separator()
-    item(PASTE, "Pegar", "Ctrl+V", 0xE77F, paste)
-    item(PASTE_LINK, "Pegar acceso directo", "", 0xE71B, paste)
     Win32.menu_separator()
     submenu("Nuevo", 0xE710)
     item(NEW_FOLDER, "Carpeta", "", 0xE8B7, 0)
@@ -110,12 +106,11 @@ struct Allowed {
 
 /// Shows the menu for the selected icons and returns the chosen command, or 0.
 fn item_menu(can: Allowed) -> u32 needs { Win32 } {
-    let paste: u32 = if can.paste { BAR } else { BAR | DISABLED }
     let share: u32 = if can.share { BAR } else { BAR | DISABLED }
     Win32.menu_begin()
     item(CUT, "Cortar", "", 0xE8C6, BAR)
     item(COPY, "Copiar", "", 0xE8C8, BAR)
-    item(PASTE_INTO, "Pegar", "", 0xE77F, paste)
+    if can.paste { item(PASTE_INTO, "Pegar", "", 0xE77F, BAR) }
     item(RENAME, "Renombrar", "", 0xE8AC, BAR)
     item(SHARE, "Compartir", "", 0xE72D, share)
     item(DELETE, "Eliminar", "", 0xE74D, BAR)
