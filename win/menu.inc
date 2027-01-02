@@ -419,6 +419,76 @@ static void name_edit(struct entry *e, const wchar_t *file) {
         swprintf(e->label, 80, L"Editar en %ls", name);
 }
 
+// Some extensions draw their icon themselves; have it drawn into a bitmap.
+static HBITMAP drawn_icon(HMENU menu, const MENUITEMINFOW *info) {
+    if (!native_menu2 && !native_menu3) return NULL;
+    MEASUREITEMSTRUCT m = { .CtlType = ODT_MENU, .itemID = info->wID, .itemWidth = (UINT)scaled(16),
+                            .itemHeight = (UINT)scaled(16), .itemData = info->dwItemData };
+    if (native_menu3) IContextMenu3_HandleMenuMsg(native_menu3, WM_MEASUREITEM, 0, (LPARAM)&m);
+    else IContextMenu2_HandleMenuMsg(native_menu2, WM_MEASUREITEM, 0, (LPARAM)&m);
+    int w = m.itemWidth > 0 && m.itemWidth <= 64 ? (int)m.itemWidth : scaled(16);
+    int h = m.itemHeight > 0 && m.itemHeight <= 64 ? (int)m.itemHeight : scaled(16);
+    BITMAPINFO format = { .bmiHeader = { sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB, 0, 0, 0, 0, 0 } };
+    uint32_t *pixels = NULL;
+    HBITMAP image = CreateDIBSection(NULL, &format, DIB_RGB_COLORS, (void **)&pixels, NULL, 0);
+    if (image == NULL) return NULL;
+    for (int i = 0; i < w * h; i++) pixels[i] = 0x002C2C2C;  // the menu's grey, transparent
+    HDC dc = CreateCompatibleDC(NULL);
+    HGDIOBJ old = SelectObject(dc, image);
+    DRAWITEMSTRUCT d = { .CtlType = ODT_MENU, .itemID = info->wID, .itemAction = ODA_DRAWENTIRE,
+                         .hwndItem = (HWND)menu, .hDC = dc, .rcItem = { 0, 0, w, h },
+                         .itemData = info->dwItemData };
+    if (native_menu3) IContextMenu3_HandleMenuMsg(native_menu3, WM_DRAWITEM, 0, (LPARAM)&d);
+    else IContextMenu2_HandleMenuMsg(native_menu2, WM_DRAWITEM, 0, (LPARAM)&d);
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    return image;
+}
+
+// The icon a registered command names, or else that of the program it runs.
+static void verb_icon(struct entry *e, const wchar_t *verb, const wchar_t *file) {
+    const wchar_t *ext = PathFindExtensionW(file);
+    wchar_t type[128] = L"", by_ext[160], classes[6][200];
+    DWORD size = sizeof type;
+    int count = 0;
+    DWORD attributes = GetFileAttributesW(file);
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        wcscpy(classes[count++], L"Directory\\Background");
+        wcscpy(classes[count++], L"Directory");
+        wcscpy(classes[count++], L"Folder");
+    } else {
+        wcscpy(classes[count++], L"*");
+        wcscpy(classes[count++], L"AllFilesystemObjects");
+        if (*ext) {
+            swprintf(by_ext, 160, L"SystemFileAssociations\\%ls", ext);
+            wcscpy(classes[count++], by_ext);
+            wcscpy(classes[count++], ext);
+            if (RegGetValueW(HKEY_CLASSES_ROOT, ext, NULL, RRF_RT_REG_SZ, NULL, type, &size) ==
+                    ERROR_SUCCESS && type[0])
+                wcscpy(classes[count++], type);
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        wchar_t key[400], value[1024];
+        if (swprintf(key, 400, L"%ls\\shell\\%ls", classes[i], verb) <= 0) continue;
+        size = sizeof value;
+        if (RegGetValueW(HKEY_CLASSES_ROOT, key, L"Icon", RRF_RT_REG_SZ, NULL, value, &size) ==
+            ERROR_SUCCESS) {
+            int index = PathParseIconLocationW(value);
+            entry_icon(e, value, index);
+            return;
+        }
+        size = sizeof value;
+        wcscat(key, L"\\command");
+        if (RegGetValueW(HKEY_CLASSES_ROOT, key, NULL, RRF_RT_REG_SZ, NULL, value, &size) ==
+            ERROR_SUCCESS) {
+            PathRemoveArgsW(value);
+            entry_icon(e, value, 0);
+            return;
+        }
+    }
+}
+
 // Copies the extensions' items of `menu` into our entries, under `parent`.
 static void copy_extensions(IContextMenu *context, HMENU menu, int parent, int level,
                             const wchar_t *file) {
@@ -427,7 +497,7 @@ static void copy_extensions(IContextMenu *context, HMENU menu, int parent, int l
         wchar_t text[80] = L"", verb[64] = L"";
         MENUITEMINFOW info = { .cbSize = sizeof info,
                                .fMask = MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_SUBMENU |
-                                        MIIM_STRING | MIIM_BITMAP,
+                                        MIIM_STRING | MIIM_BITMAP | MIIM_DATA,
                                .dwTypeData = text, .cch = 80 };
         if (!GetMenuItemInfoW(menu, (UINT)i, TRUE, &info) || (info.fType & MFT_SEPARATOR)) continue;
         // "&" marks a shortcut letter and a tab starts the key hint.
@@ -452,10 +522,10 @@ static void copy_extensions(IContextMenu *context, HMENU menu, int parent, int l
         if (_wcsicmp(verb, L"edit") == 0) name_edit(e, file);
         e->separator = false;
         // Values up to 11 are Windows' placeholders, not bitmaps.
-        if ((INT_PTR)info.hbmpItem > 11) {
-            e->bitmap = info.hbmpItem;
-            fix_alpha(e->bitmap);
-        }
+        if ((INT_PTR)info.hbmpItem > 11) e->bitmap = info.hbmpItem;
+        else if (info.hbmpItem == HBMMENU_CALLBACK) e->bitmap = drawn_icon(menu, &info);
+        fix_alpha(e->bitmap);
+        if (!e->bitmap && !info.hSubMenu && verb[0]) verb_icon(e, verb, file);
         if (info.hSubMenu) {
             e->sub = true;
             int index = entry_count - 1;
@@ -595,6 +665,9 @@ static void helper_main(const wchar_t *name) {
         SUCCEEDED(IContextMenu_QueryContextMenu(context, native, 0, EXT_FIRST, EXT_LAST, CMF_NORMAL))) {
         IContextMenu_QueryInterface(context, &IID_IContextMenu2, (void **)&native_menu2);
         IContextMenu_QueryInterface(context, &IID_IContextMenu3, (void **)&native_menu3);
+        // Some extensions add their icons only when the menu is about to open.
+        if (native_menu3) IContextMenu3_HandleMenuMsg(native_menu3, WM_INITMENUPOPUP, (WPARAM)native, 0);
+        else if (native_menu2) IContextMenu2_HandleMenuMsg(native_menu2, WM_INITMENUPOPUP, (WPARAM)native, 0);
         copy_extensions(context, native, group, 0, background ? desktop : file);
     }
     // The selection as shell items, for the commands of packaged apps.
@@ -903,11 +976,11 @@ static void run(const wchar_t *verb, const wchar_t *file, const wchar_t *args, c
     ShellExecuteW(window, verb, file, args, dir, SW_SHOWNORMAL);
 }
 
-static void open_location(const wchar_t *path) {
-    wchar_t target[MAX_PATH] = L"", args[MAX_PATH + 16];
+// The file a shortcut points at, or empty.
+static void shortcut_target(const wchar_t *path, wchar_t target[MAX_PATH]) {
+    target[0] = L'\0';
     IShellLinkW *link = NULL;
     IPersistFile *loader = NULL;
-    // A shortcut points at what it opens.
     if (SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW,
                                    (void **)&link))) {
         if (SUCCEEDED(IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&loader))) {
@@ -917,6 +990,11 @@ static void open_location(const wchar_t *path) {
         }
         IShellLinkW_Release(link);
     }
+}
+
+static void open_location(const wchar_t *path) {
+    wchar_t target[MAX_PATH], args[MAX_PATH + 16];
+    shortcut_target(path, target);  // a shortcut points at what it opens
     if (swprintf(args, MAX_PATH + 16, L"/select,\"%ls\"", target[0] ? target : path) > 0)
         run(NULL, L"explorer.exe", args, NULL);
 }
@@ -1067,4 +1145,21 @@ bool bd_win_move_file(const uint8_t *from, size_t from_len, const uint8_t *to, s
     if (op) IFileOperation_Release(op);
     trim_soon();
     return GetFileAttributesW(b) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Whether Windows can run this item, or what its shortcut opens, as administrator.
+bool bd_win_runs_as_admin(uint32_t index) {
+    if (index >= (uint32_t)icon_count || is_virtual(icons[index].path)) return false;
+    const wchar_t *path = icons[index].path;
+    wchar_t target[MAX_PATH], command[1024];
+    if (_wcsicmp(PathFindExtensionW(path), L".lnk") == 0) {
+        shortcut_target(path, target);
+        path = target;
+    }
+    const wchar_t *ext = PathFindExtensionW(path);
+    DWORD size = 1024, attributes = GetFileAttributesW(path);
+    if (!*ext || (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)))
+        return false;
+    return AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_COMMAND, ext, L"runas", command,
+                             &size) == S_OK;
 }

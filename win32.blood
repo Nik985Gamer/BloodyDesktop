@@ -36,6 +36,8 @@ pub extern service Win32 {
     fn rename_text(mut out: [u8]) -> u32 = "bd_win_rename_text"
     fn move_file(from: [u8], to: [u8]) -> bool = "bd_win_move_file"
 
+    fn runs_as_admin(index: u32) -> bool = "bd_win_runs_as_admin"
+
     // Undo and redo.
     fn history(redo: u32, mut out: [u8]) -> u32 = "bd_win_history"
     /// The renames of the last undo or redo, as "from\tto" lines.

@@ -398,15 +398,18 @@ fn run_command(mut d: Desktop, id: u32, target: u64, at: Cell, files: Files) nee
     }
 }
 
-/// The menu of the selected files. Paste needs one folder.
+/// The menu of the selected files. Paste needs one folder; "administrador", one program.
 fn selection_menu(items: [Item], target: u64) -> u32 needs { Win32 } {
     let count: u64 = 0
     for i in 0..items.len {
         if !Win32.selected(i.to_u32()) { continue }
         count += 1
     }
-    let folder = target < items.len && items[target].folder && count == 1
-    item_menu(folder && Win32.can_paste())
+    let one = target < items.len && count == 1
+    item_menu(Allowed {
+        paste: one && items[target].folder && Win32.can_paste(),
+        admin: one && Win32.runs_as_admin(target.to_u32()),
+    })
 }
 
 /// `%APPDATA%\BloodyDesktop`, creating the folder.

@@ -110,17 +110,24 @@ fn background_menu(s: Settings, can_paste: bool) -> u32 needs { Win32 } {
     Win32.menu_show(EXT_BACKGROUND)
 }
 
+/// Which optional entries the selection's menu has.
+@derive(Copy)
+struct Allowed {
+    paste: bool
+    admin: bool
+}
+
 /// Shows the menu for the selected icons and returns the chosen command, or 0.
-fn item_menu(can_paste: bool) -> u32 needs { Win32 } {
+fn item_menu(can: Allowed) -> u32 needs { Win32 } {
     Win32.menu_begin()
     item(CUT, "Cortar", "", 0xE8C6, BAR)
     item(COPY, "Copiar", "", 0xE8C8, BAR)
-    if can_paste { item(PASTE_INTO, "Pegar", "", 0xE77F, BAR) }
+    if can.paste { item(PASTE_INTO, "Pegar", "", 0xE77F, BAR) }
     item(RENAME, "Renombrar", "", 0xE8AC, BAR)
     item(DELETE, "Eliminar", "", 0xE74D, BAR)
     item(OPEN, "Abrir", "Entrar", 0xE8E5, 0)
     item(OPEN_WITH, "Abrir con...", "", 0xE7AC, 0)
-    item(RUN_AS_ADMIN, "Ejecutar como administrador", "", 0xEA18, 0)
+    if can.admin { item(RUN_AS_ADMIN, "Ejecutar como administrador", "", 0xEA18, 0) }
     item(OPEN_LOCATION, "Abrir ubicación del archivo", "", 0xE8B7, 0)
     item(COMPRESS, "Comprimir en archivo ZIP", "", 0xF012, 0)
     item(COPY_PATH, "Copiar como ruta de acceso", "Ctrl+Mayús+C", 0xE71B, 0)

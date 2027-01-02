@@ -48,6 +48,18 @@ static void entry_icon(struct entry *e, const wchar_t *file, int index) {
     PathUnquoteSpacesW(path);
     const wchar_t *ext = PathFindExtensionW(path);
     if (_wcsicmp(ext, L".png") == 0) {
+        // Packages often ship only scaled versions: "logo.png" is "logo.scale-200.png".
+        static const wchar_t *sizes[] = { L".targetsize-16_altform-unplated", L".targetsize-16",
+                                          L".targetsize-32", L".scale-100", L".scale-200",
+                                          L".scale-400" };
+        for (int i = 0; GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES && i < 6; i++) {
+            wchar_t other[1024];
+            if (swprintf(other, 1024, L"%.*ls%ls.png", (int)(ext - path), path, sizes[i]) > 0 &&
+                GetFileAttributesW(other) != INVALID_FILE_ATTRIBUTES) {
+                wcscpy(path, other);
+                break;
+            }
+        }
         IShellItemImageFactory *image = NULL;
         SIZE size = { scaled(16), scaled(16) };
         if (SUCCEEDED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItemImageFactory,
