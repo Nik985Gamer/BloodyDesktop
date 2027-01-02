@@ -10,7 +10,9 @@ pub extern service Win32 {
     fn next(mut a: i32, mut b: i32) -> u32 = "bd_win_next"
     /// Removes every icon and sets the size of a grid cell and of an icon.
     fn clear(cell_w: u32, cell_h: u32, icon: u32) = "bd_win_clear"
-    fn add(label: [u8], path: [u8], x: i32, y: i32) = "bd_win_add"
+    fn add(label: [u8], path: [u8], x: i32, y: i32, stamp: i64) = "bd_win_add"
+    /// Ends the list started by `clear`, freeing the icons that are gone.
+    fn done() = "bd_win_done"
     fn place(index: u32, x: i32, y: i32) = "bd_win_place"
     fn selected(index: u32) -> bool = "bd_win_selected"
     /// Writes a Desktop folder path (0: the user's, 1: the public one) and returns its length.
@@ -24,7 +26,7 @@ pub extern service Win32 {
     fn menu_separator() = "bd_win_menu_separator"
     fn menu_open(label: [u8], glyph: u32) = "bd_win_menu_open"
     fn menu_close() = "bd_win_menu_close"
-    fn menu_show() -> u32 = "bd_win_menu_show"
+    fn menu_show(extensions: u32) -> u32 = "bd_win_menu_show"
     fn can_paste() -> bool = "bd_win_can_paste"
     /// Runs a command Windows knows how to do on the selected icons.
     fn command(id: u32) = "bd_win_command"
@@ -33,4 +35,13 @@ pub extern service Win32 {
     fn rename_begin(index: u32) = "bd_win_rename_begin"
     fn rename_text(mut out: [u8]) -> u32 = "bd_win_rename_text"
     fn move_file(from: [u8], to: [u8]) -> bool = "bd_win_move_file"
+
+    // The original Windows desktop.
+    fn desktop_icon_enabled(clsid: [u8]) -> bool = "bd_win_desktop_icon_enabled"
+    fn display_name(path: [u8], mut out: [u8]) -> u32 = "bd_win_display_name"
+    /// Reads where Explorer has every icon; false when Explorer's desktop is not there.
+    fn layout_read() -> bool = "bd_win_layout_read"
+    /// The column and row of `path` in Explorer's grid, and the size of that grid.
+    fn layout_cell(path: [u8], mut col: u32, mut row: u32, mut cols: u32, mut rows: u32) -> bool = "bd_win_layout_cell"
+    fn layout_release() = "bd_win_layout_release"
 }

@@ -119,3 +119,23 @@ test "renaming keeps the folder and the hidden shortcut extension" {
     assert renamed_path("C:\\d\\a.txt", "a/b").is_none()
     assert renamed_path("C:\\d\\a.txt", "").is_none()
 }
+
+test "special icons come first in every order" {
+    let items: Vec<Item> = [
+        Item { label: "a", path: "C:\\a", folder: true },
+        Item { label: "Papelera", path: "shell:::{X}", folder: true, special: true },
+    ]
+    sort_items(mut items, 1)
+    assert items[0].special
+    sort_items(mut items, 0)
+    assert items[0].special
+}
+
+test "an imported place keeps its side of the screen" {
+    assert anchored(0, 25, 20) == 0
+    assert anchored(3, 25, 20) == 3
+    assert anchored(24, 25, 20) == 19
+    assert anchored(23, 25, 20) == 18
+    assert anchored(12, 25, 4) == 3
+    assert anchored(13, 25, 4) == 0
+}

@@ -1,40 +1,50 @@
 // The context menu, drawn by us, and the file commands it offers. Included by shell.c.
+//
+// Menus with other programs' extensions run in a short-lived copy of this program, so their
+// DLLs never stay in the desktop's memory.
 
-// ---- drawing the menu ------------------------------------------------------
+// ---- menu entries and drawing ----------------------------------------------
 
-enum { MENU_CHECKED = 1, MENU_DISABLED = 2, MAX_ENTRIES = 64 };
+enum { MENU_CHECKED = 1, MENU_DISABLED = 2, MAX_ENTRIES = 200, EXT_FIRST = 0x1000,
+       EXT_LAST = 0x6FFF, MAX_PATHS = 32000 };
+enum { EXT_NONE, EXT_SELECTION, EXT_BACKGROUND };
 
-struct entry { wchar_t label[64], hint[24]; wchar_t glyph; uint32_t flags; bool separator, sub; };
+// parent: index of the submenu entry this one belongs to, or -1.
+struct entry {
+    wchar_t label[80], hint[24];
+    wchar_t glyph;
+    uint32_t id, flags;
+    int parent;
+    bool separator, sub;
+    HBITMAP bitmap;                   // an extension's icon, in the helper only
+};
+
+// What the desktop hands to the helper process, through shared memory.
+struct request {
+    POINT point;
+    int count, extensions;
+    uint32_t result;
+    struct entry entries[MAX_ENTRIES];
+    wchar_t paths[MAX_PATHS];         // selected files, NUL separated, ended by an empty one
+};
 
 static struct entry entries[MAX_ENTRIES];
 static int entry_count;
-static HMENU menu_stack[4];
-static int menu_depth;
+static int open_subs[4], depth;
 static HBRUSH menu_brush;
 static HFONT menu_font, glyph_font;
 static POINT menu_point;              // screen position of the next menu
-static IContextMenu2 *native_menu2;   // set while Windows' own menu is open
+static IContextMenu2 *native_menu2;   // set in the helper while extensions are loaded
 static IContextMenu3 *native_menu3;
 
 static bool ours(ULONG_PTR data) {
     return data >= (ULONG_PTR)entries && data < (ULONG_PTR)(entries + MAX_ENTRIES);
 }
 
-static struct entry *add_entry(UINT id, HMENU sub, uint32_t flags) {
-    if (entry_count == MAX_ENTRIES || menu_stack[0] == NULL) return NULL;
+static struct entry *add_entry(uint32_t id, uint32_t flags, int parent) {
+    if (entry_count == MAX_ENTRIES) return NULL;
     struct entry *e = &entries[entry_count++];
-    *e = (struct entry){ .flags = flags, .sub = sub != NULL, .separator = id == 0 && sub == NULL };
-    MENUITEMINFOW info = { .cbSize = sizeof info,
-                           .fMask = MIIM_FTYPE | MIIM_ID | MIIM_DATA | MIIM_STATE,
-                           .fType = MFT_OWNERDRAW,
-                           .fState = (flags & MENU_DISABLED) || e->separator ? MFS_DISABLED : MFS_ENABLED,
-                           .wID = id, .dwItemData = (ULONG_PTR)e };
-    if (sub) {
-        info.fMask |= MIIM_SUBMENU;
-        info.hSubMenu = sub;
-    }
-    HMENU menu = menu_stack[menu_depth];
-    InsertMenuItemW(menu, (UINT)GetMenuItemCount(menu), TRUE, &info);
+    *e = (struct entry){ .id = id, .flags = flags, .parent = parent, .separator = id == 0 };
     return e;
 }
 
@@ -76,13 +86,26 @@ static void draw_entry(const DRAWITEMSTRUCT *d) {
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, off ? RGB(120, 120, 120) : RGB(255, 255, 255));
     RECT icon = { r.left + scaled(8), r.top, r.left + scaled(36), r.bottom };
-    if (e->flags & MENU_CHECKED) glyph_at(dc, 0xE73E, icon);
-    else if (e->glyph) glyph_at(dc, e->glyph, icon);
+    BITMAP size;
+    if (e->bitmap && GetObjectW(e->bitmap, sizeof size, &size)) {
+        HDC source = CreateCompatibleDC(dc);
+        HGDIOBJ old = SelectObject(source, e->bitmap);
+        BLENDFUNCTION f = { AC_SRC_OVER, 0, 255, size.bmBitsPixel == 32 ? AC_SRC_ALPHA : 0 };
+        AlphaBlend(dc, r.left + scaled(14), (r.top + r.bottom - scaled(16)) / 2, scaled(16),
+                   scaled(16), source, 0, 0, size.bmWidth, abs(size.bmHeight), f);
+        SelectObject(source, old);
+        DeleteDC(source);
+    } else if (e->flags & MENU_CHECKED) {
+        glyph_at(dc, 0xE73E, icon);
+    } else if (e->glyph) {
+        glyph_at(dc, e->glyph, icon);
+    }
 
     HGDIOBJ old_font = SelectObject(dc, menu_font);
-    RECT text = { r.left + scaled(44), r.top, r.right - scaled(14), r.bottom };
-    DrawTextW(dc, e->label, -1, &text, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    RECT text = { r.left + scaled(44), r.top, r.right - scaled(30), r.bottom };
+    DrawTextW(dc, e->label, -1, &text, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SetTextColor(dc, RGB(160, 160, 160));
+    text.right = r.right - scaled(14);
     DrawTextW(dc, e->hint, -1, &text, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, old_font);
     if (e->sub) {
@@ -92,88 +115,109 @@ static void draw_entry(const DRAWITEMSTRUCT *d) {
     }
 }
 
-static void free_menu(void) {
-    if (menu_stack[0]) DestroyMenu(menu_stack[0]);
-    menu_stack[0] = NULL;
-    menu_depth = 0;
-    entry_count = 0;
-    if (menu_font) DeleteObject(menu_font);
-    if (glyph_font) DeleteObject(glyph_font);
-    if (menu_brush) DeleteObject(menu_brush);
-    menu_font = glyph_font = NULL;
-    menu_brush = NULL;
-}
-
 static HFONT make_font(int size, const wchar_t *face) {
     return CreateFontW(-scaled(size), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
 }
 
-void bd_win_menu_begin(void) {
-    free_menu();
+// A popup menu with the entries under `parent`.
+static HMENU build_menu(int parent) {
+    HMENU menu = CreatePopupMenu();
+    for (int i = 0; i < entry_count; i++) {
+        struct entry *e = &entries[i];
+        if (e->parent != parent) continue;
+        MENUITEMINFOW info = { .cbSize = sizeof info,
+                               .fMask = MIIM_FTYPE | MIIM_ID | MIIM_DATA | MIIM_STATE,
+                               .fType = MFT_OWNERDRAW,
+                               .fState = (e->flags & MENU_DISABLED) || e->separator ? MFS_DISABLED
+                                                                                    : MFS_ENABLED,
+                               .wID = e->id, .dwItemData = (ULONG_PTR)e };
+        if (e->sub) {
+            info.fMask |= MIIM_SUBMENU;
+            info.hSubMenu = build_menu(i);
+        }
+        InsertMenuItemW(menu, (UINT)GetMenuItemCount(menu), TRUE, &info);
+    }
+    return menu;
+}
+
+// Shows the entries as a menu owned by `owner` and returns the chosen id.
+static UINT track(HWND owner) {
     menu_font = make_font(13, L"Segoe UI");
     glyph_font = make_font(15, L"Segoe MDL2 Assets");
     menu_brush = CreateSolidBrush(RGB(44, 44, 44));
-    menu_stack[0] = CreatePopupMenu();
+    HMENU menu = build_menu(-1);
+    MENUINFO look = { .cbSize = sizeof look,
+                      .fMask = MIM_BACKGROUND | MIM_STYLE | MIM_APPLYTOSUBMENUS,
+                      .dwStyle = MNS_NOCHECK, .hbrBack = menu_brush };
+    SetMenuInfo(menu, &look);
+    SetForegroundWindow(owner);
+    UINT id = (UINT)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, menu_point.x,
+                                     menu_point.y, owner, NULL);
+    PostMessageW(owner, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    DeleteObject(menu_font);
+    DeleteObject(glyph_font);
+    DeleteObject(menu_brush);
+    return id;
+}
+
+void bd_win_menu_begin(void) {
+    entry_count = 0;
+    depth = 0;
+    open_subs[0] = -1;
 }
 
 void bd_win_menu_item(uint32_t id, const uint8_t *label, size_t label_len, const uint8_t *hint,
                       size_t hint_len, uint32_t glyph, uint32_t flags) {
-    struct entry *e = add_entry(id, NULL, flags);
+    struct entry *e = add_entry(id, flags, open_subs[depth]);
     if (e == NULL) return;
-    to_wide(label, label_len, e->label, 64);
+    to_wide(label, label_len, e->label, 80);
     to_wide(hint, hint_len, e->hint, 24);
     e->glyph = (wchar_t)glyph;
 }
 
-void bd_win_menu_separator(void) { add_entry(0, NULL, 0); }
+void bd_win_menu_separator(void) { add_entry(0, 0, open_subs[depth]); }
 
 void bd_win_menu_open(const uint8_t *label, size_t len, uint32_t glyph) {
-    if (menu_depth >= 3) return;
-    HMENU sub = CreatePopupMenu();
-    struct entry *e = add_entry(0, sub, 0);
-    if (e == NULL) {
-        DestroyMenu(sub);
-        return;
-    }
-    to_wide(label, len, e->label, 64);
+    if (depth >= 3) return;
+    struct entry *e = add_entry(0, 0, open_subs[depth]);
+    if (e == NULL) return;
+    e->separator = false;
+    e->sub = true;
     e->glyph = (wchar_t)glyph;
-    menu_stack[++menu_depth] = sub;
+    to_wide(label, len, e->label, 80);
+    open_subs[++depth] = entry_count - 1;
 }
 
 void bd_win_menu_close(void) {
-    if (menu_depth > 0) menu_depth--;
-}
-
-static UINT track(HMENU menu) {
-    SetForegroundWindow(window);
-    UINT id = (UINT)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, menu_point.x,
-                                     menu_point.y, window, NULL);
-    PostMessageW(window, WM_NULL, 0, 0);
-    return id;
-}
-
-uint32_t bd_win_menu_show(void) {
-    if (menu_stack[0] == NULL) return 0;
-    MENUINFO look = { .cbSize = sizeof look,
-                      .fMask = MIM_BACKGROUND | MIM_STYLE | MIM_APPLYTOSUBMENUS,
-                      .dwStyle = MNS_NOCHECK, .hbrBack = menu_brush };
-    SetMenuInfo(menu_stack[0], &look);
-    UINT id = track(menu_stack[0]);
-    free_menu();
-    return id;
+    if (depth > 0) depth--;
 }
 
 // ---- the selection as shell objects ----------------------------------------
 
-// One array holding every selected file, from either Desktop folder.
-static IShellItemArray *selection(void) {
+// Papelera, Este equipo and the like are not files.
+static bool is_virtual(const wchar_t *path) { return wcsncmp(path, L"shell:", 6) == 0; }
+
+static int first_selected(void) {
+    for (int i = 0; i < icon_count; i++)
+        if (icons[i].selected && wcsncmp(icons[i].path, L"shell:", 6) != 0) return i;
+    return -1;
+}
+
+static bool usable(int i, bool virtual_too) {
+    return icons[i].selected && (virtual_too || !is_virtual(icons[i].path));
+}
+
+// One array holding every selected item, from either Desktop folder.
+static IShellItemArray *selection(bool virtual_too) {
     PIDLIST_ABSOLUTE *ids = calloc((size_t)icon_count + 1, sizeof *ids);
     IShellItemArray *array = NULL;
     UINT n = 0;
     if (ids == NULL) return NULL;
     for (int i = 0; i < icon_count; i++)
-        if (icons[i].selected && SUCCEEDED(SHParseDisplayName(icons[i].path, NULL, &ids[n], 0, NULL)))
+        if (usable(i, virtual_too) &&
+            SUCCEEDED(SHParseDisplayName(icons[i].path, NULL, &ids[n], 0, NULL)))
             n++;
     if (n > 0) SHCreateShellItemArrayFromIDLists(n, (PCIDLIST_ABSOLUTE_ARRAY)ids, &array);
     for (UINT i = 0; i < n; i++) CoTaskMemFree(ids[i]);
@@ -181,8 +225,8 @@ static IShellItemArray *selection(void) {
     return array;
 }
 
-static IDataObject *selection_data(void) {
-    IShellItemArray *array = selection();
+static IDataObject *selection_data(bool virtual_too) {
+    IShellItemArray *array = selection(virtual_too);
     IDataObject *data = NULL;
     if (array == NULL) return NULL;
     IShellItemArray_BindToHandler(array, NULL, &BHID_DataObject, &IID_IDataObject, (void **)&data);
@@ -190,10 +234,278 @@ static IDataObject *selection_data(void) {
     return data;
 }
 
-static int first_selected(void) {
-    for (int i = 0; i < icon_count; i++)
-        if (icons[i].selected) return i;
-    return -1;
+static bool desktop_path(wchar_t *out, size_t room) {
+    PWSTR path = NULL;
+    bool ok = SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_Desktop, 0, NULL, &path)) &&
+              wcslen(path) < room;
+    if (ok) wcscpy(out, path);
+    CoTaskMemFree(path);
+    return ok;
+}
+
+// ---- extensions (helper process only) --------------------------------------
+
+// Windows' own commands, which BloodyDesktop already has or does not want.
+static bool standard_verb(const wchar_t *verb) {
+    static const wchar_t *list[] = {
+        L"open", L"opennewwindow", L"opennewprocess", L"explore", L"find", L"runas", L"runasuser",
+        L"cut", L"copy", L"paste", L"pastelink", L"delete", L"rename", L"properties", L"link",
+        L"openas", L"undo", L"redo", L"refresh", L"copyaspath", L"PreviousVersions", L"pintohome",
+        L"pintostartscreen", L"pintotaskbar", L"taskbarpin", L"NewFolder",
+    };
+    if (_wcsnicmp(verb, L"Windows.", 8) == 0) return true;
+    for (size_t i = 0; i < sizeof list / sizeof *list; i++)
+        if (_wcsicmp(verb, list[i]) == 0) return true;
+    return false;
+}
+
+static bool standard_submenu(const wchar_t *label) {
+    static const wchar_t *list[] = {
+        L"Nuevo", L"New", L"Enviar a", L"Send to", L"Ver", L"View", L"Ordenar por", L"Sort by",
+        L"Agrupar por", L"Group by", L"Dar acceso a", L"Give access to",
+        L"Incluir en biblioteca", L"Include in library",
+    };
+    for (size_t i = 0; i < sizeof list / sizeof *list; i++)
+        if (_wcsicmp(label, list[i]) == 0) return true;
+    return false;
+}
+
+// Copies the extensions' items of `menu` into our entries, under `parent`.
+static void copy_extensions(IContextMenu *context, HMENU menu, int parent, int level) {
+    int count = GetMenuItemCount(menu);
+    for (int i = 0; i < count; i++) {
+        wchar_t text[80] = L"", verb[64] = L"";
+        MENUITEMINFOW info = { .cbSize = sizeof info,
+                               .fMask = MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_SUBMENU |
+                                        MIIM_STRING | MIIM_BITMAP,
+                               .dwTypeData = text, .cch = 80 };
+        if (!GetMenuItemInfoW(menu, (UINT)i, TRUE, &info) || (info.fType & MFT_SEPARATOR)) continue;
+        // "&" marks a shortcut letter and a tab starts the key hint.
+        int used = 0;
+        for (const wchar_t *c = text; *c && *c != L'\t'; c++)
+            if (*c != L'&') text[used++] = *c;
+        text[used] = L'\0';
+        if (used == 0) continue;
+        if (info.hSubMenu) {
+            if (level >= 2 || (level == 0 && standard_submenu(text))) continue;
+        } else if (info.wID >= EXT_FIRST && info.wID <= EXT_LAST) {
+            IContextMenu_GetCommandString(context, info.wID - EXT_FIRST, GCS_VERBW, NULL,
+                                          (CHAR *)verb, 64);
+            if (level == 0 && (standard_verb(verb) || wcsncmp(text, L"Anclar", 6) == 0)) continue;
+        } else {
+            continue;
+        }
+        struct entry *e = add_entry(info.hSubMenu ? 0 : info.wID,
+                                    info.fState & MFS_DISABLED ? MENU_DISABLED : 0, parent);
+        if (e == NULL) return;
+        wcscpy(e->label, text);
+        e->separator = false;
+        // Values up to 11 are Windows' placeholders, not bitmaps.
+        if ((INT_PTR)info.hbmpItem > 11) e->bitmap = info.hbmpItem;
+        if (info.hSubMenu) {
+            e->sub = true;
+            int index = entry_count - 1;
+            // Some extensions fill their submenu only when it is about to open.
+            if (native_menu3)
+                IContextMenu3_HandleMenuMsg(native_menu3, WM_INITMENUPOPUP, (WPARAM)info.hSubMenu, i);
+            else if (native_menu2)
+                IContextMenu2_HandleMenuMsg(native_menu2, WM_INITMENUPOPUP, (WPARAM)info.hSubMenu, i);
+            copy_extensions(context, info.hSubMenu, index, level + 1);
+        }
+    }
+}
+
+// Windows' context menu object for the selected files, or for the Desktop itself.
+static IContextMenu *shell_context(HWND owner, const wchar_t *paths, int extensions) {
+    IContextMenu *context = NULL;
+    if (extensions == EXT_BACKGROUND) {
+        wchar_t desktop[MAX_PATH];
+        IShellFolder *root = NULL, *folder = NULL;
+        PIDLIST_ABSOLUTE id = NULL;
+        if (desktop_path(desktop, MAX_PATH) && SUCCEEDED(SHParseDisplayName(desktop, NULL, &id, 0, NULL)) &&
+            SUCCEEDED(SHGetDesktopFolder(&root)) &&
+            SUCCEEDED(IShellFolder_BindToObject(root, (PCUIDLIST_RELATIVE)id, NULL, &IID_IShellFolder,
+                                                (void **)&folder)))
+            IShellFolder_CreateViewObject(folder, owner, &IID_IContextMenu, (void **)&context);
+        if (folder) IShellFolder_Release(folder);
+        if (root) IShellFolder_Release(root);
+        CoTaskMemFree(id);
+        return context;
+    }
+    // Windows takes files from one folder: those next to the first one.
+    const wchar_t *end = wcsrchr(paths, L'\\');
+    if (end == NULL) return NULL;
+    size_t dir = (size_t)(end - paths) + 1;
+    static PIDLIST_ABSOLUTE ids[512];
+    static PCUITEMID_CHILD children[512];
+    IShellFolder *folder = NULL;
+    UINT n = 0;
+    for (const wchar_t *path = paths; *path && n < 512; path += wcslen(path) + 1) {
+        if (_wcsnicmp(path, paths, dir) != 0 || wcschr(path + dir, L'\\') != NULL ||
+            FAILED(SHParseDisplayName(path, NULL, &ids[n], 0, NULL)))
+            continue;
+        IShellFolder *parent = NULL;
+        if (SUCCEEDED(SHBindToParent(ids[n], &IID_IShellFolder, (void **)&parent, &children[n]))) {
+            if (folder) IShellFolder_Release(parent);
+            else folder = parent;
+            n++;
+        } else {
+            CoTaskMemFree(ids[n]);
+        }
+    }
+    if (folder) {
+        IShellFolder_GetUIObjectOf(folder, owner, n, children, &IID_IContextMenu, NULL,
+                                   (void **)&context);
+        IShellFolder_Release(folder);
+    }
+    return context;
+}
+
+static LRESULT CALLBACK helper_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_MEASUREITEM && ours(((MEASUREITEMSTRUCT *)lp)->itemData)) {
+        measure_entry((MEASUREITEMSTRUCT *)lp);
+        return TRUE;
+    }
+    if (msg == WM_DRAWITEM && ours(((DRAWITEMSTRUCT *)lp)->itemData)) {
+        draw_entry((DRAWITEMSTRUCT *)lp);
+        return TRUE;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static BOOL CALLBACK any_visible(HWND hwnd, LPARAM found) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId() && IsWindowVisible(hwnd)) *(bool *)found = true;
+    return TRUE;
+}
+
+// Keeps the helper alive while an extension's command is still working.
+static void linger(void) {
+    DWORD start = GetTickCount();
+    for (;;) {
+        MSG msg;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        bool visible = false;
+        EnumWindows(any_visible, (LPARAM)&visible);
+        if (!visible && GetTickCount() - start > 5000) return;
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 200, QS_ALLINPUT);
+    }
+}
+
+// The whole life of the helper: show the menu, report the choice, run an extension.
+static void helper_main(const wchar_t *name) {
+    wchar_t done_name[96];
+    swprintf(done_name, 96, L"%ls-done", name);
+    HANDLE map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
+    HANDLE done = OpenEventW(EVENT_MODIFY_STATE, FALSE, done_name);
+    struct request *ask = map ? MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof *ask) : NULL;
+    if (ask == NULL || done == NULL) return;
+
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (FAILED(OleInitialize(NULL))) return;
+    dpi = GetDpiForSystem();
+    WNDCLASSEXW wc = { .cbSize = sizeof wc, .lpfnWndProc = helper_proc,
+                       .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"BloodyDesktopMenu" };
+    RegisterClassExW(&wc);
+    HWND owner = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0,
+                                 NULL, NULL, wc.hInstance, NULL);
+    entry_count = ask->count;
+    memcpy(entries, ask->entries, sizeof(struct entry) * (size_t)entry_count);
+    menu_point = ask->point;
+
+    IContextMenu *context = shell_context(owner, ask->paths, ask->extensions);
+    HMENU native = CreatePopupMenu();
+    if (context && SUCCEEDED(IContextMenu_QueryContextMenu(context, native, 0, EXT_FIRST, EXT_LAST,
+                                                           CMF_NORMAL))) {
+        IContextMenu_QueryInterface(context, &IID_IContextMenu2, (void **)&native_menu2);
+        IContextMenu_QueryInterface(context, &IID_IContextMenu3, (void **)&native_menu3);
+        int before = entry_count;
+        add_entry(0, 0, -1);
+        copy_extensions(context, native, -1, 0);
+        if (entry_count == before + 1) entry_count = before;  // nothing to separate
+    }
+    ShowWindow(owner, SW_SHOW);  // it has no size; Windows needs it to close the menu properly
+    UINT id = track(owner);
+    ShowWindow(owner, SW_HIDE);
+    ask->result = id < EXT_FIRST ? id : 0;
+    SetEvent(done);  // the desktop carries on
+    if (id >= EXT_FIRST && context) {
+        wchar_t desktop[MAX_PATH] = L"";
+        char desktop_a[MAX_PATH] = "";
+        desktop_path(desktop, MAX_PATH);
+        WideCharToMultiByte(CP_ACP, 0, desktop, -1, desktop_a, MAX_PATH, NULL, NULL);
+        CMINVOKECOMMANDINFOEX call = { .cbSize = sizeof call,
+                                       .fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+                                       .hwnd = owner,
+                                       .lpVerb = MAKEINTRESOURCEA(id - EXT_FIRST),
+                                       .lpVerbW = MAKEINTRESOURCEW(id - EXT_FIRST),
+                                       .lpDirectory = desktop_a, .lpDirectoryW = desktop,
+                                       .nShow = SW_SHOWNORMAL, .ptInvoke = menu_point };
+        IContextMenu_InvokeCommand(context, (CMINVOKECOMMANDINFO *)&call);
+        linger();
+        OleFlushClipboard();  // keep what an extension copied after we exit
+    }
+}
+
+// Starts the helper and waits for its answer, still painting the desktop meanwhile.
+static UINT ask_helper(int extensions) {
+    wchar_t name[64], done_name[96], exe[MAX_PATH], line[MAX_PATH + 128];
+    static unsigned turn;
+    swprintf(name, 64, L"Local\\BloodyDesktop-%lu-%u", GetCurrentProcessId(), ++turn);
+    swprintf(done_name, 96, L"%ls-done", name);
+    HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
+                                    sizeof(struct request), name);
+    HANDLE done = CreateEventW(NULL, TRUE, FALSE, done_name);
+    struct request *ask = map ? MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof *ask) : NULL;
+    UINT result = 0;
+    bool started = false;
+    if (ask && done && GetModuleFileNameW(NULL, exe, MAX_PATH)) {
+        ask->point = menu_point;
+        ask->extensions = extensions;
+        ask->count = entry_count;
+        memcpy(ask->entries, entries, sizeof(struct entry) * (size_t)entry_count);
+        size_t used = 0;
+        for (int i = 0; i < icon_count; i++) {
+            if (!usable(i, false)) continue;
+            size_t len = wcslen(icons[i].path) + 1;
+            if (used + len >= MAX_PATHS) break;
+            wmemcpy(ask->paths + used, icons[i].path, len);
+            used += len;
+        }
+        ask->paths[used] = L'\0';
+        swprintf(line, MAX_PATH + 128, L"\"%ls\" --bd-menu %ls", exe, name);
+        STARTUPINFOW start = { .cb = sizeof start };
+        PROCESS_INFORMATION process;
+        if (CreateProcessW(exe, line, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &start,
+                           &process)) {
+            started = true;
+            AllowSetForegroundWindow(process.dwProcessId);
+            HANDLE wait[2] = { done, process.hProcess };
+            while (MsgWaitForMultipleObjects(2, wait, FALSE, INFINITE, QS_ALLINPUT) ==
+                   WAIT_OBJECT_0 + 2) {
+                MSG msg;
+                while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            result = ask->result;
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+        }
+    }
+    if (ask) UnmapViewOfFile(ask);
+    if (done) CloseHandle(done);
+    if (map) CloseHandle(map);
+    return started ? result : track(window);  // without a helper, our own items still work
+}
+
+uint32_t bd_win_menu_show(uint32_t extensions) {
+    return extensions == EXT_NONE ? track(window) : ask_helper((int)extensions);
 }
 
 // ---- clipboard -------------------------------------------------------------
@@ -204,7 +516,7 @@ static CLIPFORMAT drop_effect_format(void) {
 
 // Cut and copy, in the format Explorer and other programs understand.
 static void to_clipboard(DWORD effect) {
-    IDataObject *data = selection_data();
+    IDataObject *data = selection_data(false);
     if (data == NULL) return;
     HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, sizeof effect);
     if (memory) {
@@ -221,14 +533,14 @@ static void to_clipboard(DWORD effect) {
 static void copy_paths(void) {
     size_t room = 1;
     for (int i = 0; i < icon_count; i++)
-        if (icons[i].selected) room += wcslen(icons[i].path) + 4;
+        if (usable(i, false)) room += wcslen(icons[i].path) + 4;
     HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, room * sizeof(wchar_t));
     if (memory == NULL) return;
     wchar_t *out = GlobalLock(memory);
     size_t used = 0;
     out[0] = L'\0';
     for (int i = 0; i < icon_count; i++) {
-        if (!icons[i].selected) continue;
+        if (!usable(i, false)) continue;
         int n = swprintf(out + used, room - used, L"%ls\"%ls\"", used ? L"\r\n" : L"", icons[i].path);
         if (n > 0) used += (size_t)n;
     }
@@ -256,7 +568,7 @@ static IFileOperation *file_operation(DWORD flags) {
 
 // To the Recycle Bin, or for good when `forever` (Windows then asks first).
 static void delete_selection(bool forever) {
-    IShellItemArray *array = selection();
+    IShellItemArray *array = selection(false);
     if (array == NULL) return;
     IFileOperation *op = file_operation(forever ? 0 : FOF_ALLOWUNDO);
     if (op) {
@@ -265,15 +577,6 @@ static void delete_selection(bool forever) {
         IFileOperation_Release(op);
     }
     IShellItemArray_Release(array);
-}
-
-static bool desktop_path(wchar_t *out, size_t room) {
-    PWSTR path = NULL;
-    bool ok = SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_Desktop, 0, NULL, &path)) &&
-              wcslen(path) < room;
-    if (ok) wcscpy(out, path);
-    CoTaskMemFree(path);
-    return ok;
 }
 
 // Files on the clipboard: their paths, one at a time.
@@ -376,120 +679,74 @@ static void open_location(const wchar_t *path) {
         run(NULL, L"explorer.exe", args, NULL);
 }
 
-// Uses the tar.exe that ships with Windows, without showing a console.
-static void compress_selection(void) {
-    int first = first_selected();
-    if (first < 0) return;
-    static wchar_t line[32000];
-    wchar_t zip[MAX_PATH], stem[MAX_PATH], tar[MAX_PATH];
-    if (wcslen(icons[first].path) >= MAX_PATH - 16) return;
-    wcscpy(stem, icons[first].path);
-    wchar_t *slash = wcsrchr(stem, L'\\'), *dot = wcsrchr(stem, L'.');
-    if (dot && slash && dot > slash + 1) *dot = L'\0';
-    swprintf(zip, MAX_PATH, L"%ls.zip", stem);
-    for (int n = 2; GetFileAttributesW(zip) != INVALID_FILE_ATTRIBUTES && n < 100; n++)
-        swprintf(zip, MAX_PATH, L"%ls (%d).zip", stem, n);
-    if (!GetSystemDirectoryW(tar, MAX_PATH - 10)) return;
-    wcscat(tar, L"\\tar.exe");
-    int used = swprintf(line, 32000, L"\"%ls\" -a -c -f \"%ls\"", tar, zip);
-    for (int i = 0; i < icon_count && used > 0; i++) {
-        if (!icons[i].selected) continue;
-        const wchar_t *name = wcsrchr(icons[i].path, L'\\');
-        if (name == NULL) continue;
-        int n = swprintf(line + used, (size_t)(32000 - used), L" -C \"%.*ls\" \"%ls\"",
-                         (int)(name - icons[i].path), icons[i].path, name + 1);
-        if (n < 0) return;  // too many files for one command line
-        used += n;
+// Appends text to a PowerShell single-quoted string, doubling anything that would end it.
+static bool quote(wchar_t *out, size_t room, size_t *used, const wchar_t *text) {
+    if (*used + 2 * wcslen(text) + 4 >= room) return false;
+    out[(*used)++] = L'\'';
+    for (; *text; text++) {
+        // PowerShell also treats the typographic quotes U+2018 to U+201B as quotes.
+        if (*text == L'\'' || (*text >= 0x2018 && *text <= 0x201B)) out[(*used)++] = *text;
+        out[(*used)++] = *text;
     }
-    STARTUPINFOW start = { .cb = sizeof start };
-    PROCESS_INFORMATION process;
-    if (CreateProcessW(tar, line, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &start, &process)) {
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
-    }
+    out[(*used)++] = L'\'';
+    out[*used] = L'\0';
+    return true;
 }
 
-// "Mostrar más opciones": Windows' classic menu, with whatever other programs added to it.
-static void classic_menu(bool background) {
-    IContextMenu *context = NULL;
-    if (background) {
-        wchar_t desktop[MAX_PATH];
-        IShellFolder *root = NULL, *folder = NULL;
-        PIDLIST_ABSOLUTE id = NULL;
-        if (desktop_path(desktop, MAX_PATH) && SUCCEEDED(SHParseDisplayName(desktop, NULL, &id, 0, NULL)) &&
-            SUCCEEDED(SHGetDesktopFolder(&root)) &&
-            SUCCEEDED(IShellFolder_BindToObject(root, (PCUIDLIST_RELATIVE)id, NULL, &IID_IShellFolder,
-                                                (void **)&folder)))
-            IShellFolder_CreateViewObject(folder, window, &IID_IContextMenu, (void **)&context);
-        if (folder) IShellFolder_Release(folder);
-        if (root) IShellFolder_Release(root);
-        CoTaskMemFree(id);
-    } else {
-        // The classic menu takes files from one folder: those next to the first selected one.
-        int first = first_selected();
-        if (first < 0) return;
-        const wchar_t *end = wcsrchr(icons[first].path, L'\\');
-        if (end == NULL) return;
-        size_t dir = (size_t)(end - icons[first].path) + 1;
-        PIDLIST_ABSOLUTE *ids = calloc((size_t)icon_count, sizeof *ids);
-        PCUITEMID_CHILD *children = calloc((size_t)icon_count, sizeof *children);
-        IShellFolder *folder = NULL;
-        UINT n = 0;
-        for (int i = 0; ids && children && i < icon_count; i++) {
-            const wchar_t *path = icons[i].path;
-            if (!icons[i].selected || _wcsnicmp(path, icons[first].path, dir) != 0 ||
-                wcschr(path + dir, L'\\') != NULL ||
-                FAILED(SHParseDisplayName(path, NULL, &ids[n], 0, NULL)))
-                continue;
-            IShellFolder *parent = NULL;
-            if (SUCCEEDED(SHBindToParent(ids[n], &IID_IShellFolder, (void **)&parent, &children[n]))) {
-                if (folder) IShellFolder_Release(parent);
-                else folder = parent;
-                n++;
-            } else {
-                CoTaskMemFree(ids[n]);
-            }
-        }
-        if (folder) {
-            IShellFolder_GetUIObjectOf(folder, window, n, children, &IID_IContextMenu, NULL,
-                                       (void **)&context);
-            IShellFolder_Release(folder);
-        }
-        for (UINT i = 0; i < n; i++) CoTaskMemFree(ids[i]);
-        free(children);
-        free(ids);
-    }
-    if (context == NULL) return;
+static bool append(wchar_t *out, size_t room, size_t *used, const wchar_t *text) {
+    size_t len = wcslen(text);
+    if (*used + len + 1 >= room) return false;
+    wmemcpy(out + *used, text, len + 1);
+    *used += len;
+    return true;
+}
 
-    HMENU menu = CreatePopupMenu();
-    if (SUCCEEDED(IContextMenu_QueryContextMenu(context, menu, 0, 1, 0x7FFF,
-                                                CMF_NORMAL | CMF_CANRENAME))) {
-        IContextMenu_QueryInterface(context, &IID_IContextMenu2, (void **)&native_menu2);
-        IContextMenu_QueryInterface(context, &IID_IContextMenu3, (void **)&native_menu3);
-        UINT id = track(menu);
-        if (native_menu2) IContextMenu2_Release(native_menu2);
-        if (native_menu3) IContextMenu3_Release(native_menu3);
-        native_menu2 = NULL;
-        native_menu3 = NULL;
-        if (id > 0) {
-            wchar_t verb[64] = L"";
-            IContextMenu_GetCommandString(context, id - 1, GCS_VERBW, NULL, (CHAR *)verb, 64);
-            if (wcscmp(verb, L"rename") == 0) {
-                push(EV_COMMAND, CMD_RENAME, first_selected());
-            } else {
-                CMINVOKECOMMANDINFOEX call = { .cbSize = sizeof call,
-                                               .fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
-                                               .hwnd = window,
-                                               .lpVerb = MAKEINTRESOURCEA(id - 1),
-                                               .lpVerbW = MAKEINTRESOURCEW(id - 1),
-                                               .nShow = SW_SHOWNORMAL,
-                                               .ptInvoke = menu_point };
-                IContextMenu_InvokeCommand(context, (CMINVOKECOMMANDINFO *)&call);
-            }
-        }
+// Compress-Archive ships with Windows. The ZIP goes on your Desktop, which is always
+// writable (the Public one is not), and any error is shown.
+static void compress_selection(void) {
+    static wchar_t line[32000];
+    wchar_t desktop[MAX_PATH], stem[MAX_PATH], zip[MAX_PATH * 2], shell[MAX_PATH + 64];
+    int first = -1;
+    for (int i = 0; i < icon_count && first < 0; i++)
+        if (usable(i, false)) first = i;
+    if (first < 0 || !desktop_path(desktop, MAX_PATH)) return;
+    const wchar_t *name = wcsrchr(icons[first].path, L'\\');
+    if (name == NULL || wcslen(name) >= MAX_PATH) return;
+    wcscpy(stem, name + 1);
+    wchar_t *dot = wcsrchr(stem, L'.');
+    if (dot && dot != stem) *dot = L'\0';
+    swprintf(zip, MAX_PATH * 2, L"%ls\\%ls.zip", desktop, stem);
+    for (int n = 2; GetFileAttributesW(zip) != INVALID_FILE_ATTRIBUTES && n < 100; n++)
+        swprintf(zip, MAX_PATH * 2, L"%ls\\%ls (%d).zip", desktop, stem, n);
+
+    size_t used = 0, room = 32000;
+    bool ok = append(line, room, &used, L"powershell.exe -NoProfile -NonInteractive -Command \""
+                                        L"try { Compress-Archive -ErrorAction Stop -LiteralPath ");
+    bool more = false;
+    for (int i = 0; ok && i < icon_count; i++) {
+        if (!usable(i, false)) continue;
+        if (more) ok = append(line, room, &used, L",");
+        ok = ok && quote(line, room, &used, icons[i].path);
+        more = true;
     }
-    DestroyMenu(menu);
-    IContextMenu_Release(context);
+    ok = ok && append(line, room, &used, L" -DestinationPath ") && quote(line, room, &used, zip) &&
+         append(line, room, &used, L" } catch { (New-Object -ComObject WScript.Shell).Popup("
+                                   L"$_.Exception.Message, 0, 'BloodyDesktop') }\"");
+    if (!ok) {
+        MessageBoxW(window, L"Demasiados archivos para comprimir a la vez.", L"BloodyDesktop", MB_OK);
+        return;
+    }
+    if (!GetSystemDirectoryW(shell, MAX_PATH)) return;
+    wcscat(shell, L"\\WindowsPowerShell\\v1.0\\powershell.exe");
+    STARTUPINFOW start = { .cb = sizeof start };
+    PROCESS_INFORMATION process;
+    if (CreateProcessW(shell, line, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &start,
+                       &process)) {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    } else {
+        MessageBoxW(window, L"No se pudo iniciar PowerShell.", L"BloodyDesktop", MB_OK);
+    }
 }
 
 void bd_win_command(uint32_t id) {
@@ -506,8 +763,6 @@ void bd_win_command(uint32_t id) {
                 run(NULL, L"powershell.exe", NULL, desktop);
         }
         break;
-    case CMD_MORE_BACKGROUND: classic_menu(true); break;
-    case CMD_MORE_ITEM: classic_menu(false); break;
     case CMD_OPEN_WITH:
         if (path) {
             OPENASINFO info = { path, NULL, OAIF_ALLOW_REGISTRATION | OAIF_EXEC };
@@ -522,8 +777,9 @@ void bd_win_command(uint32_t id) {
     case CMD_DELETE_FOREVER: delete_selection(true); break;
     case CMD_COMPRESS: compress_selection(); break;
     case CMD_COPY_PATH: copy_paths(); break;
+    case CMD_EMPTY_BIN: SHEmptyRecycleBinW(window, NULL, 0); break;
     case CMD_PROPERTIES: {
-        IDataObject *data = selection_data();
+        IDataObject *data = selection_data(true);
         if (data) {
             SHMultiFileProperties(data, 0);
             IDataObject_Release(data);
@@ -531,6 +787,11 @@ void bd_win_command(uint32_t id) {
         break;
     }
     }
+    // Show the result at once instead of waiting for Windows' notification.
+    if (id == CMD_PASTE || id == CMD_PASTE_LINK || id == CMD_DELETE || id == CMD_DELETE_FOREVER ||
+        id == CMD_EMPTY_BIN)
+        push(EV_LAYOUT, 0, 0);
+    if (id != CMD_CUT && id != CMD_COPY && id != CMD_COPY_PATH) trim_soon();
 }
 
 // Runs Windows' "New shortcut" assistant on an empty .lnk file.
@@ -556,5 +817,6 @@ bool bd_win_move_file(const uint8_t *from, size_t from_len, const uint8_t *to, s
         IFileOperation_PerformOperations(op);
     if (item) IShellItem_Release(item);
     if (op) IFileOperation_Release(op);
+    trim_soon();
     return GetFileAttributesW(b) != INVALID_FILE_ATTRIBUTES;
 }

@@ -8,6 +8,8 @@ pub struct Item {
     pub folder: bool
     pub size: u64 = 0
     pub modified: i64 = 0
+    /// Papelera, Este equipo and the like: not files.
+    pub special: bool = false
 }
 
 /// A position in the icon grid.
@@ -37,8 +39,11 @@ pub fn label_of(name: str) -> str {
     name.clone()
 }
 
-/// Folders first, then by name ignoring ASCII case.
+/// Special icons first, then folders, then by name ignoring ASCII case.
 pub fn order(a: Item, b: Item) -> Ordering {
+    if a.special != b.special {
+        return if a.special { Ordering.Less } else { Ordering.Greater }
+    }
     if a.folder != b.folder {
         return if a.folder { Ordering.Less } else { Ordering.Greater }
     }
@@ -229,6 +234,7 @@ fn extension(path: str) -> str {
 }
 
 fn by_size(a: Item, b: Item) -> Ordering {
+    if a.special || b.special { return order(a, b) }
     if a.folder != b.folder || a.size == b.size { return order(a, b) }
     a.size.cmp(b.size)
 }
@@ -236,12 +242,14 @@ fn by_size(a: Item, b: Item) -> Ordering {
 fn by_type(a: Item, b: Item) -> Ordering {
     let x = extension(a.path)
     let y = extension(b.path)
+    if a.special || b.special { return order(a, b) }
     if a.folder != b.folder || x == y { return order(a, b) }
     x.cmp(y)
 }
 
 // Newest first.
 fn by_date(a: Item, b: Item) -> Ordering {
+    if a.special || b.special { return order(a, b) }
     if a.folder != b.folder || a.modified == b.modified { return order(a, b) }
     b.modified.cmp(a.modified)
 }
@@ -291,4 +299,15 @@ pub fn renamed_path(path: str, label: str) -> Option<str> {
     // Shortcuts hide their extension, so it is put back.
     let suffix = name[shown_name.len()..name.len()]
     .Some("$dir$label$suffix")
+}
+
+/// Maps a column or row of a grid with `from` of them onto one with `to`. Icons in the far
+/// half stay the same distance from the far edge.
+pub fn anchored(at: u32, from: u32, to: u32) -> u32 {
+    if to == 0 { return 0 }
+    if at.to_u64() * 2 >= from.to_u64() && at < from {
+        let back = from - 1 - at
+        return if back < to { to - 1 - back } else { 0 }
+    }
+    std.num.min(at, to - 1)
 }

@@ -4,22 +4,27 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <wchar.h>
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <shlguid.h>
+#include <shlwapi.h>
+#include <exdisp.h>
+#include <servprov.h>
 #include <knownfolders.h>
 #include <wincodec.h>
 
 enum { EV_QUIT, EV_OPEN, EV_DROP, EV_BUTTON, EV_LAYOUT, EV_MENU, EV_RENAMED, EV_COMMAND };
 // Command ids, as numbered in menu.blood.
 enum { CMD_REFRESH = 20, CMD_PASTE = 21, CMD_PASTE_LINK = 22, CMD_TERMINAL = 42,
-       CMD_MORE_BACKGROUND = 43, CMD_OPEN_WITH = 51, CMD_RUN_AS_ADMIN = 52, CMD_OPEN_LOCATION = 53,
+       CMD_OPEN_WITH = 51, CMD_RUN_AS_ADMIN = 52, CMD_OPEN_LOCATION = 53,
        CMD_CUT = 54, CMD_COPY = 55, CMD_RENAME = 56, CMD_DELETE = 57, CMD_COMPRESS = 58,
-       CMD_COPY_PATH = 59, CMD_PROPERTIES = 60, CMD_MORE_ITEM = 61, CMD_DELETE_FOREVER = 62 };
-enum { WM_FILES_CHANGED = WM_APP + 1, WM_RENAME_DONE = WM_APP + 2, RELOAD_TIMER = 3 };
+       CMD_COPY_PATH = 59, CMD_PROPERTIES = 60, CMD_DELETE_FOREVER = 62, CMD_EMPTY_BIN = 63 };
+enum { WM_FILES_CHANGED = WM_APP + 1, WM_RENAME_DONE = WM_APP + 2, RELOAD_TIMER = 3, TRIM_TIMER = 4 };
 enum { IDLE_TIMER = 1, CLOCK_TIMER = 2, BAR_H = 40, BUTTONS = 4, MAX_EVENTS = 16 };
 enum { TILE_W = 320, TILE_H = 192 };  // the only paint buffer, whatever is repainted
 enum mode { IDLE, PRESSED, DRAGGING, BAND };
@@ -27,7 +32,7 @@ enum mode { IDLE, PRESSED, DRAGGING, BAND };
 static const wchar_t *BUTTON_TEXT[BUTTONS] = { L"Explorador", L"Tareas", L"Actualizar", L"Salir" };
 
 // ox/oy: position before a drag. was: selected before the selection box started.
-struct icon { wchar_t *label, *path; HBITMAP image; int x, y, ox, oy; bool selected, was; };
+struct icon { wchar_t *label, *path; long long stamp; HBITMAP image; int x, y, ox, oy; bool selected, was; };
 struct event { uint32_t kind; int32_t a, b; };
 
 static HWND window;
@@ -35,6 +40,11 @@ static HFONT font;
 static UINT dpi = 96;
 static struct icon *icons;
 static int icon_count, icon_room;
+static struct icon *old_icons;       // the previous list, while a new one arrives
+static int old_count;
+static bool icons_resized;
+static int hot = -1;                 // the icon under the pointer
+static HBITMAP glow;                 // one faint white pixel
 static int cell_w = 92, cell_h = 96, icon_px = 48;
 // The scaled wallpaper lives in a file mapped into memory, so it costs no private RAM.
 static HANDLE wall_file = INVALID_HANDLE_VALUE, wall_map;
@@ -66,6 +76,7 @@ static bool to_wide(const uint8_t *text, size_t len, wchar_t *out, int cap) {
 
 static void repaint_icon(int i);
 static void select_only(int only);
+static void trim_soon(void);
 
 // ---- wallpaper -------------------------------------------------------------
 
@@ -204,6 +215,8 @@ static void paint_icon(HDC dc, int i) {
         HBRUSH frame = CreateSolidBrush(RGB(120, 180, 255));
         FrameRect(dc, &cell, frame);
         DeleteObject(frame);
+    } else if (i == hot) {
+        blend(dc, cell.left, cell.top, cell_w, cell_h, glow, 1);
     }
     if (icons[i].image)
         blend(dc, cell.left + (cell_w - icon_px) / 2, cell.top + scaled(6), icon_px, icon_px,
@@ -320,7 +333,18 @@ static void repaint_icon(int i) {
     InvalidateRect(window, &r, FALSE);
 }
 
+static void trim_soon(void) { SetTimer(window, TRIM_TIMER, 2000, NULL); }
+
+// Hands back memory that loading icons and file operations left behind.
+static void trim_memory(void) {
+    unmap_wallpaper();
+    CoFreeUnusedLibraries();
+    HeapCompact(GetProcessHeap(), 0);
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
 #include "menu.inc"
+#include "windows.inc"
 
 // ---- renaming --------------------------------------------------------------
 
@@ -353,7 +377,7 @@ static LRESULT CALLBACK rename_proc(HWND box, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void bd_win_rename_begin(uint32_t index) {
-    if (index >= (uint32_t)icon_count) return;
+    if (index >= (uint32_t)icon_count || is_virtual(icons[index].path)) return;
     finish_rename(false);
     select_only((int)index);
     renaming = (int)index;
@@ -412,6 +436,13 @@ static void set_selected(int i, bool on) {
 // Selects only icon `only`, or nothing when it is -1.
 static void select_only(int only) {
     for (int i = 0; i < icon_count; i++) set_selected(i, i == only);
+}
+
+static void hover(int i) {
+    if (i == hot) return;
+    repaint_icon(hot);
+    hot = i;
+    repaint_icon(hot);
 }
 
 static void select_all(void) {
@@ -486,6 +517,13 @@ static void mouse_down(HWND hwnd, POINT p, bool ctrl) {
 }
 
 static void mouse_move(POINT p) {
+    if (mode == IDLE) {
+        hover(icon_at(p));
+        TRACKMOUSEEVENT leave = { sizeof leave, TME_LEAVE, window, 0 };
+        TrackMouseEvent(&leave);
+        return;
+    }
+    hover(-1);
     if (mode == BAND) {
         stretch_band(p);
         return;
@@ -596,8 +634,9 @@ static int client_height(HWND hwnd) {
 
 // Tells us when something on either Desktop changes.
 static void watch_desktops(void) {
-    const KNOWNFOLDERID *folders[2] = { &FOLDERID_Desktop, &FOLDERID_PublicDesktop };
-    for (int i = 0; i < 2; i++) {
+    const KNOWNFOLDERID *folders[3] = { &FOLDERID_Desktop, &FOLDERID_PublicDesktop,
+                                        &FOLDERID_RecycleBinFolder };
+    for (int i = 0; i < 3; i++) {
         PIDLIST_ABSOLUTE id = NULL;
         if (FAILED(SHGetKnownFolderIDList(folders[i], 0, NULL, &id))) continue;
         SHChangeNotifyEntry entry = { id, FALSE };
@@ -649,32 +688,24 @@ static LRESULT CALLBACK desktop_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_RBUTTONUP:
         if (mode == IDLE && p.y < client_height(hwnd) - scaled(BAR_H)) open_menu(icon_at(p), p);
         return 0;
+    case WM_MOUSELEAVE: hover(-1); return 0;
     case WM_MEASUREITEM:
         if (ours(((MEASUREITEMSTRUCT *)lp)->itemData)) {
             measure_entry((MEASUREITEMSTRUCT *)lp);
             return TRUE;
         }
-        [[fallthrough]];  // an item of Windows' own menu
+        break;
     case WM_DRAWITEM:
-    case WM_INITMENUPOPUP:
-    case WM_MENUCHAR:
-        if (msg == WM_DRAWITEM && ours(((DRAWITEMSTRUCT *)lp)->itemData)) {
+        if (ours(((DRAWITEMSTRUCT *)lp)->itemData)) {
             draw_entry((DRAWITEMSTRUCT *)lp);
             return TRUE;
-        }
-        if (native_menu3) {
-            LRESULT result = 0;
-            if (SUCCEEDED(IContextMenu3_HandleMenuMsg2(native_menu3, msg, wp, lp, &result))) return result;
-        } else if (native_menu2) {
-            IContextMenu2_HandleMenuMsg(native_menu2, msg, wp, lp);
-            return msg == WM_INITMENUPOPUP ? 0 : TRUE;
         }
         break;
     case WM_RENAME_DONE:
         if ((HWND)lp == rename_box) finish_rename(wp != 0);
         return 0;
     case WM_FILES_CHANGED:
-        SetTimer(hwnd, RELOAD_TIMER, 500, NULL);  // several changes make one reload
+        SetTimer(hwnd, RELOAD_TIMER, 150, NULL);  // several changes make one reload
         return 0;
     case WM_TIMER:
         if (wp == RELOAD_TIMER) {
@@ -682,6 +713,9 @@ static LRESULT CALLBACK desktop_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 KillTimer(hwnd, RELOAD_TIMER);
                 push(EV_LAYOUT, 0, 0);
             }
+        } else if (wp == TRIM_TIMER && mode == IDLE) {
+            KillTimer(hwnd, TRIM_TIMER);
+            trim_memory();
         } else if (wp == IDLE_TIMER && mode == IDLE && wall_map) {
             KillTimer(hwnd, IDLE_TIMER);
             unmap_wallpaper();
@@ -708,6 +742,12 @@ static LRESULT CALLBACK desktop_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 }
 
 bool bd_win_create(void) {
+    // Started by ask_helper: show one menu and leave.
+    const wchar_t *helper = wcsstr(GetCommandLineW(), L" --bd-menu ");
+    if (helper) {
+        helper_main(helper + wcslen(L" --bd-menu "));
+        ExitProcess(0);
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (FAILED(OleInitialize(NULL))) return false;  // also needed by the clipboard
     dpi = GetDpiForSystem();
@@ -718,6 +758,8 @@ bool bd_win_create(void) {
     void *pixel = NULL;
     tint = CreateDIBSection(NULL, &one, DIB_RGB_COLORS, &pixel, NULL, 0);
     if (tint) *(uint32_t *)pixel = 0x50253850;  // premultiplied ARGB
+    glow = CreateDIBSection(NULL, &one, DIB_RGB_COLORS, &pixel, NULL, 0);
+    if (glow) *(uint32_t *)pixel = 0x28282828;
     WNDCLASSEXW wc = { .cbSize = sizeof wc, .style = CS_DBLCLKS, .lpfnWndProc = desktop_proc,
                        .hInstance = GetModuleHandleW(NULL),
                        .hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW),
@@ -759,23 +801,37 @@ uint32_t bd_win_next(int32_t *a, int32_t *b) {
 
 // ---- icons -----------------------------------------------------------------
 
+static void free_icon(struct icon *icon) {
+    free(icon->label);
+    free(icon->path);
+    if (icon->image) DeleteObject(icon->image);
+}
+
+// Starts a new list of icons; bd_win_done ends it.
 void bd_win_clear(uint32_t w, uint32_t h, uint32_t icon) {
     finish_rename(false);
-    for (int i = 0; i < icon_count; i++) {
-        free(icons[i].label);
-        free(icons[i].path);
-        if (icons[i].image) DeleteObject(icons[i].image);
-    }
-    icon_count = 0;
-    anchor = -1;
     if (mode != IDLE) {
         mode = IDLE;
         ReleaseCapture();
     }
+    icons_resized = icon_px != (int)icon;
+    old_icons = icons;
+    old_count = icon_count;
+    icons = NULL;
+    icon_count = icon_room = 0;
+    anchor = hot = -1;
     cell_w = (int)w;
     cell_h = (int)h;
     icon_px = (int)icon;
     InvalidateRect(window, NULL, FALSE);
+}
+
+void bd_win_done(void) {
+    for (int i = 0; i < old_count; i++) free_icon(&old_icons[i]);
+    free(old_icons);
+    old_icons = NULL;
+    old_count = 0;
+    if (icons_resized) trim_soon();
 }
 
 // The icon Explorer would show, at exactly icon_px, with per-pixel alpha.
@@ -790,8 +846,9 @@ static HBITMAP load_icon(const wchar_t *path) {
     return image;
 }
 
+// `stamp` changes when the file does; a negative one means "always load the icon again".
 void bd_win_add(const uint8_t *label, size_t label_len, const uint8_t *path, size_t path_len,
-                int32_t x, int32_t y) {
+                int32_t x, int32_t y, int64_t stamp) {
     static wchar_t name[512], file[4096];
     if (!to_wide(label, label_len, name, 512) || !to_wide(path, path_len, file, 4096)) {
         name[0] = file[0] = L'\0';  // keep indexes in step with Blood's list
@@ -803,13 +860,24 @@ void bd_win_add(const uint8_t *label, size_t label_len, const uint8_t *path, siz
         icons = grown;
         icon_room = room;
     }
-    wchar_t *copy = _wcsdup(name), *full = _wcsdup(file);
-    if (copy == NULL || full == NULL) {
-        free(copy);
-        free(full);
+    struct icon next = { .label = _wcsdup(name), .path = _wcsdup(file), .stamp = stamp, .x = x, .y = y };
+    if (next.label == NULL || next.path == NULL) {
+        free_icon(&next);
         return;
     }
-    icons[icon_count++] = (struct icon){ .label = copy, .path = full, .image = load_icon(file), .x = x, .y = y };
+    // Reuse the bitmap and the selection of the same file: no disk reading.
+    for (int i = 0; i < old_count; i++) {
+        struct icon *old = &old_icons[i];
+        if (old->path == NULL || wcscmp(old->path, file) != 0) continue;
+        next.selected = old->selected;
+        if (!icons_resized && stamp >= 0 && old->stamp == stamp) {
+            next.image = old->image;
+            old->image = NULL;
+        }
+        break;
+    }
+    if (next.image == NULL) next.image = load_icon(file);
+    icons[icon_count++] = next;
 }
 
 void bd_win_place(uint32_t index, int32_t x, int32_t y) {

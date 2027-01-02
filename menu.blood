@@ -22,7 +22,6 @@ const NEW_ZIP: u32 = 33
 const DISPLAY: u32 = 40
 const PERSONALIZE: u32 = 41
 const TERMINAL: u32 = 42
-const MORE_BACKGROUND: u32 = 43
 const OPEN: u32 = 50
 const OPEN_WITH: u32 = 51
 const RUN_AS_ADMIN: u32 = 52
@@ -34,8 +33,14 @@ const DELETE: u32 = 57
 const COMPRESS: u32 = 58
 const COPY_PATH: u32 = 59
 const PROPERTIES: u32 = 60
-const MORE_ITEM: u32 = 61
 const DELETE_FOREVER: u32 = 62
+const EMPTY_BIN: u32 = 63
+const COPY_LAYOUT: u32 = 7
+
+// Which of other programs' menu entries to add, as numbered in `win/menu.inc`.
+const EXT_NONE: u32 = 0
+const EXT_SELECTION: u32 = 1
+const EXT_BACKGROUND: u32 = 2
 
 // Item flags.
 const CHECKED: u32 = 1
@@ -67,6 +72,7 @@ fn background_menu(s: Settings, can_paste: bool) -> u32 needs { Win32 } {
     item(ALIGN_GRID, "Alinear iconos a la cuadrícula", "", 0, checked(s.align))
     Win32.menu_separator()
     item(SHOW_ICONS, "Mostrar iconos del escritorio", "", 0, checked(s.show_icons))
+    item(COPY_LAYOUT, "Copiar distribución de Windows", "", 0, 0)
     Win32.menu_close()
     submenu("Ordenar por", 0xE8CB)
     item(SORT_NAME, "Nombre", "", 0, 0)
@@ -89,9 +95,7 @@ fn background_menu(s: Settings, can_paste: bool) -> u32 needs { Win32 } {
     item(DISPLAY, "Configuración de pantalla", "", 0xE7F4, 0)
     item(PERSONALIZE, "Personalizar", "", 0xE771, 0)
     item(TERMINAL, "Abrir en Terminal", "", 0xE756, 0)
-    Win32.menu_separator()
-    item(MORE_BACKGROUND, "Mostrar más opciones", "", 0xE712, 0)
-    Win32.menu_show()
+    Win32.menu_show(EXT_BACKGROUND)
 }
 
 /// Shows the menu for the selected icons and returns the chosen command, or 0.
@@ -109,7 +113,14 @@ fn item_menu() -> u32 needs { Win32 } {
     item(COMPRESS, "Comprimir en archivo ZIP", "", 0xF012, 0)
     item(COPY_PATH, "Copiar como ruta de acceso", "Ctrl+Mayús+C", 0xE71B, 0)
     item(PROPERTIES, "Propiedades", "Alt+Entrar", 0xE946, 0)
-    Win32.menu_separator()
-    item(MORE_ITEM, "Mostrar más opciones", "Mayús+F10", 0xE712, 0)
-    Win32.menu_show()
+    Win32.menu_show(EXT_SELECTION)
+}
+
+/// The menu of Papelera, Este equipo and the other icons that are not files.
+fn special_menu(recycle_bin: bool) -> u32 needs { Win32 } {
+    Win32.menu_begin()
+    item(OPEN, "Abrir", "Entrar", 0xE8E5, 0)
+    if recycle_bin { item(EMPTY_BIN, "Vaciar Papelera de reciclaje", "", 0xE74D, 0) }
+    item(PROPERTIES, "Propiedades", "Alt+Entrar", 0xE946, 0)
+    Win32.menu_show(EXT_NONE)
 }

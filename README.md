@@ -13,7 +13,10 @@ Dibuja con GDI (sin GPU ni librería `ui`) para gastar poca memoria. La lógica 
 - Arrastrar mueve todo lo seleccionado; los iconos que estorban pasan a las casillas que quedan libres.
 - La cuadrícula ocupa todo el ancho y alto disponibles.
 - Menú contextual (clic derecho, `Mayús+F10`) como el de Windows 11: Ver, Ordenar por, Actualizar, Pegar, Nuevo, ajustes, Terminal y, sobre un icono, Cortar, Copiar, Cambiar nombre, Eliminar, Abrir con, administrador, ubicación, ZIP, ruta y Propiedades.
-- **Mostrar más opciones** abre el menú clásico de Windows, con lo que añadan otros programas.
+- El menú incluye las entradas de otros programas (WinRAR, VS Code...). Se cargan en un proceso aparte que se cierra después, para no ocupar memoria.
+- Iconos especiales (Papelera, Este equipo, Red...) según tu configuración de Windows.
+- La primera vez copia la distribución del escritorio de Windows; también está en **Ver > Copiar distribución de Windows**.
+- Resalta el icono bajo el puntero.
 - Atajos: `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+Mayús+C`, `Supr`, `Mayús+Supr`, `F2`, `F5`, `Alt+Enter`.
 - Se actualiza solo cuando cambia el Escritorio.
 - Del menú de Windows 11 faltan **Compartir**, **Anclar a Inicio** y **Deshacer**.
@@ -75,4 +78,5 @@ Después cierra sesión. Si la pantalla se queda vacía, ejecuta `explorer.exe` 
 | `model.blood` | Lógica sin Windows (ordenar, colocar, intercambiar), probada en `model_tests.blood` |
 | `menu.blood` | Opciones del menú contextual |
 | `win32.blood`, `win/shell.c` | Ventana Win32: pintado, iconos, ratón y fondo |
-| `win/menu.inc` | Dibujo del menú y operaciones de archivos |
+| `win/menu.inc` | Dibujo del menú, extensiones y operaciones de archivos |
+| `win/windows.inc` | Iconos especiales y distribución del escritorio de Windows |
