@@ -189,3 +189,13 @@ test "a helper window joins the pin it comes from" {
     assert groups[0].windows.len() == 1
     assert groups[1].windows.len() == 1
 }
+
+test "an Xbox start-up window joins its game" {
+    let pins: Vec<Pin> = [Pin { aumid: "Microsoft.4297127D64EC6_8wekyb3d8bbwe!Minecraft", exe: "", name: "Minecraft" }]
+    let windows: Vec<Window> = [
+        Window { handle: 1, aumid: "", exe: "C:\\Program Files\\WindowsApps\\Microsoft.GamingServices_1_x64__8wekyb3d8bbwe\\GamingServicesUI\\GamingServicesUI.exe", title: "Minecraft Launcher" },
+    ]
+    let groups = group_windows(pins.view_of(), windows.view_of())
+    assert groups.len() == 1
+    assert groups[0].windows.len() == 1
+}

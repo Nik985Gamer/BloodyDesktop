@@ -364,7 +364,12 @@ pub fn in_package(exe: str, aumid: str) -> bool {
 /// pinned package, or a window titled exactly like the pin. Folder windows never count.
 pub fn resembles(w: Window, pin: Pin) -> bool {
     if std.text.ascii_lower_str(w.exe).ends_with("\\explorer.exe") { return false }
-    in_package(w.exe, pin.aumid) || same_name(w.title, pin.name)
+    if in_package(w.exe, pin.aumid) || same_name(w.title, pin.name) { return true }
+    // Xbox games start inside a window of Gaming Services, titled after the game.
+    if !std.text.ascii_lower_str(w.exe).ends_with("\\gamingservicesui.exe") { return false }
+    let title = std.text.ascii_lower_str(w.title)
+    let name = std.text.ascii_lower_str(pin.name)
+    !title.is_empty() && !name.is_empty() && (title.contains(name) || name.contains(title))
 }
 
 /// The buttons: every pinned app first, then the other open apps, each with its windows.

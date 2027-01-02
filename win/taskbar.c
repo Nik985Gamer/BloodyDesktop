@@ -34,7 +34,7 @@ static const PROPERTYKEY AUMID_KEY = {
     { 0x9F4C2855, 0x9F79, 0x4B39, { 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3 } }, 5 };
 
 struct pin { PIDLIST_ABSOLUTE id; wchar_t aumid[260], exe[MAX_PATH], name[128]; HBITMAP image; };
-struct open { HWND window; wchar_t aumid[260], exe[MAX_PATH]; };
+struct open { HWND window; wchar_t aumid[260], exe[MAX_PATH], title[128]; };
 struct button { int pin, count; HWND windows[MAX_PER_BUTTON]; };
 struct image { wchar_t key[MAX_PATH]; HBITMAP bitmap; HICON icon; };
 
@@ -51,7 +51,7 @@ static int button_count;
 static struct image images[MAX_ICONS];
 static int image_count;
 static int hot = -1;
-static bool refresh_wanted = true, appbar, fullscreen;
+static bool refresh_wanted = true, refresh_pending, appbar, fullscreen;
 static RECT old_work_area;
 static int shown_minute = -1;
 
@@ -222,7 +222,8 @@ static bool belongs_on_bar(HWND w) {
 }
 
 static void describe(struct open *o) {
-    o->aumid[0] = o->exe[0] = L'\0';
+    o->aumid[0] = o->exe[0] = o->title[0] = L'\0';
+    GetWindowTextW(o->window, o->title, 128);
     IPropertyStore *store = NULL;
     if (SUCCEEDED(SHGetPropertyStoreForWindow(o->window, &IID_IPropertyStore, (void **)&store))) {
         PROPVARIANT value;
@@ -621,10 +622,16 @@ static void CALLBACK window_event(HWINEVENTHOOK hook, DWORD event, HWND w, LONG 
         check_fullscreen();
         InvalidateRect(bar, NULL, FALSE);
     }
-    bool known = find_open(w) >= 0;
-    if (event == EVENT_OBJECT_NAMECHANGE && known) return;  // titles change all the time
+    int at = find_open(w);
+    bool known = at >= 0;
+    if (event == EVENT_OBJECT_NAMECHANGE && known) {
+        // A new title can be what ties a start-up window to its pin.
+        wchar_t title[128] = L"";
+        GetWindowTextW(w, title, 128);
+        if (wcscmp(title, opened[at].title) == 0) return;
+    }
     if (!known && (GetAncestor(w, GA_ROOT) != w || !belongs_on_bar(w))) return;
-    SetTimer(bar, REFRESH_TIMER, 120, NULL);
+    if (!refresh_pending) refresh_pending = SetTimer(bar, REFRESH_TIMER, 120, NULL) != 0;
 }
 
 static LRESULT CALLBACK bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -666,6 +673,7 @@ static LRESULT CALLBACK bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == REFRESH_TIMER) {
             KillTimer(hwnd, REFRESH_TIMER);
+            refresh_pending = false;
             refresh_wanted = true;
         } else if (wp == LATE_TIMER) {
             KillTimer(hwnd, LATE_TIMER);
@@ -793,8 +801,7 @@ uint32_t bd_bar_windows(uint8_t *out, size_t cap) {
     size_t used = 0;
     wchar_t line[800], title[128];
     for (int i = 0; i < open_count; i++) {
-        title[0] = L'\0';
-        GetWindowTextW(opened[i].window, title, 128);
+        wcscpy(title, opened[i].title);
         plain(title);
         swprintf(line, 800, L"%llu\t%ls\t%ls\t%ls\n",
                  (unsigned long long)(uintptr_t)opened[i].window, opened[i].aumid, opened[i].exe, title);
