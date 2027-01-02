@@ -16,6 +16,7 @@
 #include <shlwapi.h>
 #include <propsys.h>
 #include <dwmapi.h>
+#include <appmodel.h>
 #include <knownfolders.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "dwmapi")
@@ -26,13 +27,13 @@
 enum { BAR_QUIT, BAR_REFRESH };
 enum { BAR_H = 45, BUTTON_W = 48, ICON = 24, CLOCK_W = 96 };
 enum { MAX_PINS = 64, MAX_OPEN = 256, MAX_BUTTONS = 128, MAX_PER_BUTTON = 48, MAX_ICONS = 96 };
-enum { CLOCK_TIMER = 1, REFRESH_TIMER = 2, TRIM_TIMER = 3, WM_APPBAR = WM_APP + 10,
+enum { CLOCK_TIMER = 1, REFRESH_TIMER = 2, TRIM_TIMER = 3, LATE_TIMER = 4, WM_APPBAR = WM_APP + 10,
        WM_QUIT_DESKTOP = WM_APP + 3, MENU_TASKS = 1000, MENU_QUIT = 1001 };
 
 static const PROPERTYKEY AUMID_KEY = {
     { 0x9F4C2855, 0x9F79, 0x4B39, { 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3 } }, 5 };
 
-struct pin { PIDLIST_ABSOLUTE id; wchar_t aumid[260], exe[MAX_PATH]; HBITMAP image; };
+struct pin { PIDLIST_ABSOLUTE id; wchar_t aumid[260], exe[MAX_PATH], name[128]; HBITMAP image; };
 struct open { HWND window; wchar_t aumid[260], exe[MAX_PATH]; };
 struct button { int pin, count; HWND windows[MAX_PER_BUTTON]; };
 struct image { wchar_t key[MAX_PATH]; HBITMAP bitmap; HICON icon; };
@@ -101,6 +102,12 @@ static void add_pin(PCIDLIST_ABSOLUTE id) {
     } else if (!pin->aumid[0] &&
                SUCCEEDED(IShellItem2_GetDisplayName(item, SIGDN_PARENTRELATIVEPARSING, &text))) {
         wcsncpy(pin->aumid, text, 259);
+        CoTaskMemFree(text);
+    }
+    text = NULL;
+    if (SUCCEEDED(IShellItem2_GetDisplayName(item, SIGDN_NORMALDISPLAY, &text)) && text) {
+        wcsncpy(pin->name, text, 127);
+        if (_wcsicmp(PathFindExtensionW(pin->name), L".lnk") == 0) *PathFindExtensionW(pin->name) = L'\0';
         CoTaskMemFree(text);
     }
     // File Explorer's shortcut points at a folder, not at a program.
@@ -215,6 +222,7 @@ static bool belongs_on_bar(HWND w) {
 }
 
 static void describe(struct open *o) {
+    o->aumid[0] = o->exe[0] = L'\0';
     IPropertyStore *store = NULL;
     if (SUCCEEDED(SHGetPropertyStoreForWindow(o->window, &IID_IPropertyStore, (void **)&store))) {
         PROPVARIANT value;
@@ -229,6 +237,10 @@ static void describe(struct open *o) {
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (process) {
         if (!QueryFullProcessImageNameW(process, 0, o->exe, &size)) o->exe[0] = L'\0';
+        // Store and Xbox apps (WhatsApp, Minecraft) carry their id on the process.
+        UINT32 room = 260;
+        if (!o->aumid[0] && GetApplicationUserModelId(process, &room, o->aumid) != ERROR_SUCCESS)
+            o->aumid[0] = L'\0';
         CloseHandle(process);
     }
     // One host shows many Store apps; only their ids tell them apart.
@@ -252,43 +264,79 @@ static BOOL CALLBACK collect(HWND w, LPARAM lp) {
     return TRUE;
 }
 
+// Some apps set their identity a moment after showing their window, so it is read every
+// time, and once more shortly after a window appears.
 static void load_windows(void) {
     int kept = 0;
-    for (int i = 0; i < open_count; i++)
-        if (IsWindow(opened[i].window) && belongs_on_bar(opened[i].window)) opened[kept++] = opened[i];
+    for (int i = 0; i < open_count; i++) {
+        if (!IsWindow(opened[i].window) || !belongs_on_bar(opened[i].window)) continue;
+        opened[kept] = opened[i];
+        describe(&opened[kept++]);
+    }
     open_count = kept;
     EnumWindows(collect, 0);
+    if (open_count > kept) SetTimer(bar, LATE_TIMER, 2000, NULL);
 }
 
 // ---- icons of apps that are not pinned -------------------------------------
 
+static void forget_images(void) {
+    for (int i = 0; i < image_count; i++) {
+        if (images[i].bitmap) DeleteObject(images[i].bitmap);
+        if (images[i].icon) DestroyIcon(images[i].icon);
+    }
+    image_count = 0;
+}
+
+static HBITMAP path_image(const wchar_t *path) {
+    IShellItemImageFactory *item = NULL;
+    HBITMAP image = NULL;
+    if (path[0] && SUCCEEDED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItemImageFactory,
+                                                         (void **)&item))) {
+        image = item_image(item);
+        IShellItemImageFactory_Release(item);
+    }
+    return image;
+}
+
+static HBITMAP app_image(const wchar_t *aumid) {
+    IShellItemImageFactory *item = NULL;
+    HBITMAP image = NULL;
+    if (aumid[0] && SUCCEEDED(SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, 0, aumid,
+                                                        &IID_IShellItemImageFactory,
+                                                        (void **)&item))) {
+        image = item_image(item);
+        IShellItemImageFactory_Release(item);
+    }
+    return image;
+}
+
+// The icon the window itself shows. A copy, since it dies with its app.
+static HICON window_icon(HWND w) {
+    DWORD_PTR icon = 0;
+    const WPARAM kinds[3] = { ICON_BIG, ICON_SMALL2, ICON_SMALL };
+    for (int i = 0; !icon && i < 3; i++)
+        SendMessageTimeoutW(w, WM_GETICON, kinds[i], 0, SMTO_ABORTIFHUNG, 100, &icon);
+    if (!icon) icon = GetClassLongPtrW(w, GCLP_HICON);
+    if (!icon) icon = GetClassLongPtrW(w, GCLP_HICONSM);
+    return icon ? CopyIcon((HICON)icon) : NULL;
+}
+
+// Best first: the installed app's own icon, the window's, the program file's. Nothing is
+// remembered when all fail, so a later repaint tries again.
 static const struct image *image_for(const struct open *o) {
     const wchar_t *key = o->aumid[0] ? o->aumid : o->exe;
     for (int i = 0; i < image_count; i++)
         if (_wcsnicmp(images[i].key, key, MAX_PATH - 1) == 0) return &images[i];
-    if (image_count == MAX_ICONS) {
-        for (int i = 0; i < image_count; i++)
-            if (images[i].bitmap) DeleteObject(images[i].bitmap);
-        image_count = 0;
-    }
-    struct image *image = &images[image_count++];
-    *image = (struct image){ 0 };
-    wcsncpy(image->key, key, MAX_PATH - 1);
-    IShellItemImageFactory *item = NULL;
-    if (o->aumid[0] && SUCCEEDED(SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, 0, o->aumid,
-                                                           &IID_IShellItemImageFactory,
-                                                           (void **)&item))) {
-        image->bitmap = item_image(item);
-        IShellItemImageFactory_Release(item);
-    }
-    if (!image->bitmap && o->exe[0] &&
-        SUCCEEDED(SHCreateItemFromParsingName(o->exe, NULL, &IID_IShellItemImageFactory,
-                                              (void **)&item))) {
-        image->bitmap = item_image(item);
-        IShellItemImageFactory_Release(item);
-    }
-    if (!image->bitmap) image->icon = (HICON)GetClassLongPtrW(o->window, GCLP_HICON);
-    return image;
+    struct image next = { 0 };
+    wcsncpy(next.key, key, MAX_PATH - 1);
+    next.bitmap = app_image(o->aumid);
+    if (!next.bitmap) next.icon = window_icon(o->window);
+    if (!next.bitmap && !next.icon) next.bitmap = path_image(o->exe);
+    if (!next.bitmap && !next.icon) return NULL;
+    if (image_count == MAX_ICONS) forget_images();
+    images[image_count] = next;
+    return &images[image_count++];
 }
 
 // ---- painting --------------------------------------------------------------
@@ -348,6 +396,11 @@ static void paint_button(HDC dc, int i, HWND active) {
         box(dc, r.left + scaled(2), scaled(4), r.right - scaled(2), r.bottom - scaled(4),
             i == hot ? RGB(62, 62, 68) : RGB(50, 50, 56), scaled(8));
     int x = (r.left + r.right - scaled(ICON)) / 2, y = (r.bottom - scaled(ICON)) / 2 - scaled(1);
+    // A pin whose icon did not load gets another chance.
+    if (b->pin >= 0 && !pins[b->pin].image) {
+        pins[b->pin].image = app_image(pins[b->pin].aumid);
+        if (!pins[b->pin].image) pins[b->pin].image = path_image(pins[b->pin].exe);
+    }
     if (b->pin >= 0 && pins[b->pin].image) {
         draw_image(dc, pins[b->pin].image, NULL, x, y);
     } else if (b->count) {
@@ -614,6 +667,9 @@ static LRESULT CALLBACK bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == REFRESH_TIMER) {
             KillTimer(hwnd, REFRESH_TIMER);
             refresh_wanted = true;
+        } else if (wp == LATE_TIMER) {
+            KillTimer(hwnd, LATE_TIMER);
+            refresh_wanted = true;
         } else if (wp == CLOCK_TIMER) {
             SYSTEMTIME now;
             GetLocalTime(&now);
@@ -712,26 +768,36 @@ static void add_line(uint8_t *out, size_t cap, size_t *used, const wchar_t *line
     if (n > 0) *used += (size_t)n - 1;
 }
 
-// "id<TAB>program" for each pin, in order.
+// Tabs and line breaks separate the fields, so none may be inside one.
+static void plain(wchar_t *text) {
+    for (; *text; text++)
+        if (*text == L'\t' || *text == L'\r' || *text == L'\n') *text = L' ';
+}
+
+// "id<TAB>program<TAB>name" for each pin, in order.
 uint32_t bd_bar_pins(uint8_t *out, size_t cap) {
     load_pins();
     size_t used = 0;
-    wchar_t line[600];
+    wchar_t line[760];
     for (int i = 0; i < pin_count; i++) {
-        swprintf(line, 600, L"%ls\t%ls\n", pins[i].aumid, pins[i].exe);
+        plain(pins[i].name);
+        swprintf(line, 760, L"%ls\t%ls\t%ls\n", pins[i].aumid, pins[i].exe, pins[i].name);
         add_line(out, cap, &used, line);
     }
     return (uint32_t)used;
 }
 
-// "window<TAB>id<TAB>program" for each window, oldest first.
+// "window<TAB>id<TAB>program<TAB>title" for each window, oldest first.
 uint32_t bd_bar_windows(uint8_t *out, size_t cap) {
     load_windows();
     size_t used = 0;
-    wchar_t line[640];
+    wchar_t line[800], title[128];
     for (int i = 0; i < open_count; i++) {
-        swprintf(line, 640, L"%llu\t%ls\t%ls\n", (unsigned long long)(uintptr_t)opened[i].window,
-                 opened[i].aumid, opened[i].exe);
+        title[0] = L'\0';
+        GetWindowTextW(opened[i].window, title, 128);
+        plain(title);
+        swprintf(line, 800, L"%llu\t%ls\t%ls\t%ls\n",
+                 (unsigned long long)(uintptr_t)opened[i].window, opened[i].aumid, opened[i].exe, title);
         add_line(out, cap, &used, line);
     }
     return (uint32_t)used;

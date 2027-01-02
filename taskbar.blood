@@ -9,9 +9,9 @@ pub extern service Taskbar {
     fn create() -> bool = "bd_bar_create"
     /// Waits until the buttons must be rebuilt, or returns `BAR_QUIT`.
     fn next() -> u32 = "bd_bar_next"
-    /// "id\tprogram" lines for the apps pinned to Windows' taskbar, in order.
+    /// "id\tprogram\tname" lines for the apps pinned to Windows' taskbar, in order.
     fn pins(mut out: [u8]) -> u32 = "bd_bar_pins"
-    /// "window\tid\tprogram" lines for the open windows.
+    /// "window\tid\tprogram\ttitle" lines for the open windows.
     fn windows(mut out: [u8]) -> u32 = "bd_bar_windows"
     fn begin() = "bd_bar_begin"
     /// A button: the number of its pin, or -1.
@@ -28,8 +28,8 @@ fn read_pins() -> Vec<bloodydesktop.Pin> needs { Taskbar } {
     let pins: Vec<bloodydesktop.Pin> = []
     for line in text.lines() {
         let parts = line.split("\t")
-        if parts.len() != 2 { continue }
-        pins.push(bloodydesktop.Pin { aumid: parts[0].clone(), exe: parts[1].clone() })
+        if parts.len() != 3 { continue }
+        pins.push(bloodydesktop.Pin { aumid: parts[0].clone(), exe: parts[1].clone(), name: parts[2].clone() })
     }
     pins
 }
@@ -41,9 +41,9 @@ fn read_windows() -> Vec<bloodydesktop.Window> needs { Taskbar } {
     let windows: Vec<bloodydesktop.Window> = []
     for line in text.lines() {
         let parts = line.split("\t")
-        if parts.len() != 3 { continue }
+        if parts.len() != 4 { continue }
         let handle = std.num.parse_u64(parts[0]) ?? 0
-        windows.push(bloodydesktop.Window { handle, aumid: parts[1].clone(), exe: parts[2].clone() })
+        windows.push(bloodydesktop.Window { handle, aumid: parts[1].clone(), exe: parts[2].clone(), title: parts[3].clone() })
     }
     windows
 }

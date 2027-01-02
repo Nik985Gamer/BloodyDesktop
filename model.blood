@@ -317,6 +317,7 @@ pub fn anchored(at: u32, from: u32, to: u32) -> u32 {
 pub struct Pin {
     pub aumid: str
     pub exe: str
+    pub name: str = ""
 }
 
 /// An open window.
@@ -324,6 +325,7 @@ pub struct Window {
     pub handle: u64
     pub aumid: str
     pub exe: str
+    pub title: str = ""
 }
 
 /// One taskbar button. `pin` is the number of the pinned app, or -1.
@@ -345,6 +347,26 @@ pub fn belongs(w: Window, aumid: str, exe: str) -> bool {
     same_name(w.exe, exe) && (w.aumid.is_empty() || aumid.is_empty())
 }
 
+/// Whether a program file is part of the Store package behind `aumid`
+/// ("Name_publisher!App"), which installs under "WindowsApps\Name_version__publisher".
+pub fn in_package(exe: str, aumid: str) -> bool {
+    let family = aumid.split("!")
+    if family.len() != 2 { return false }
+    let parts = family[0].split("_")
+    if parts.len() != 2 { return false }
+    let path = std.text.ascii_lower_str(exe)
+    let name = std.text.ascii_lower_str(parts[0])
+    let publisher = std.text.ascii_lower_str(parts[1])
+    path.contains("\\windowsapps\\${name}_") && path.contains("__${publisher}\\")
+}
+
+/// A looser match for apps that open from a helper with no usable id: a program inside the
+/// pinned package, or a window titled exactly like the pin. Folder windows never count.
+pub fn resembles(w: Window, pin: Pin) -> bool {
+    if std.text.ascii_lower_str(w.exe).ends_with("\\explorer.exe") { return false }
+    in_package(w.exe, pin.aumid) || same_name(w.title, pin.name)
+}
+
 /// The buttons: every pinned app first, then the other open apps, each with its windows.
 pub fn group_windows(pins: [Pin], windows: [Window]) -> Vec<Group> {
     let groups: Vec<Group> = []
@@ -357,6 +379,14 @@ pub fn group_windows(pins: [Pin], windows: [Window]) -> Vec<Group> {
             if belongs(windows[i], groups[g].aumid, groups[g].exe) {
                 at = g
                 break
+            }
+        }
+        if at == groups.len() {
+            for p in 0..pins.len {
+                if resembles(windows[i], pins[p]) {
+                    at = p
+                    break
+                }
             }
         }
         if at == groups.len() {

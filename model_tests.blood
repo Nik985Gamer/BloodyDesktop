@@ -170,6 +170,22 @@ test "pinned apps keep their button while closed" {
 }
 
 test "a line from Windows keeps its empty fields" {
-    assert "12\tChrome\t".split("\t").len() == 3
+    assert "12\tChrome\t\t".split("\t").len() == 4
     assert "\tC:\\a.exe".split("\t").len() == 2
+}
+
+test "a helper window joins the pin it comes from" {
+    let pins: Vec<Pin> = [
+        Pin { aumid: "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", exe: "", name: "WhatsApp" },
+        Pin { aumid: "", exe: "C:\\launcher.exe", name: "Minecraft Launcher" },
+    ]
+    let windows: Vec<Window> = [
+        Window { handle: 1, aumid: "", exe: "C:\\Program Files\\WindowsApps\\5319275A.WhatsAppDesktop_2.1.0.0_x64__cv1g1gvanyjgm\\WhatsApp.Root.exe" },
+        Window { handle: 2, aumid: "", exe: "C:\\bootstrap.exe", title: "Minecraft Launcher" },
+        Window { handle: 3, aumid: "", exe: "C:\\Windows\\explorer.exe", title: "WhatsApp" },
+    ]
+    let groups = group_windows(pins.view_of(), windows.view_of())
+    assert groups.len() == 3
+    assert groups[0].windows.len() == 1
+    assert groups[1].windows.len() == 1
 }
