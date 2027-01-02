@@ -7,7 +7,7 @@
 
 enum { MENU_CHECKED = 1, MENU_DISABLED = 2, MENU_BAR = 4, MAX_ENTRIES = 300, MAX_BAR = 6,
        EXT_FIRST = 0x1000, EXT_LAST = 0x6FFF, HANDLER_FIRST = 0x7000, PACKAGED_FIRST = 0x7100,
-       BAR_ID = 0x7F00, CODE_ID = 0x7E00, HIDDEN = -2, MAX_PATHS = 32000, MENU_W = 330, ROW_H = 36, LINE_H = 9, BAR_ROW_H = 54 };
+       BAR_ID = 0x7F00, CODE_ID = 0x7E00, HIDDEN = -2, MAX_PATHS = 32000, MENU_W = 330, SUBMENU_W = 280, ROW_H = 36, LINE_H = 9, BAR_ROW_H = 54 };
 enum { EXT_NONE, EXT_SELECTION, EXT_BACKGROUND };
 
 #define MENU_MARGIN_H 8
@@ -67,7 +67,10 @@ static struct entry *add_entry(uint32_t id, uint32_t flags, int parent) {
 
 static void measure_entry(MEASUREITEMSTRUCT *m) {
     struct entry *e = (struct entry *)m->itemData;
-    m->itemWidth = (UINT)scaled(MENU_W);
+    // Submenus use a smaller width.
+    bool is_submenu = e->parent >= 0;
+    int width = is_submenu ? SUBMENU_W : MENU_W;
+    m->itemWidth = (UINT)scaled(width);
     m->itemHeight = (UINT)scaled(e == &bar_row ? BAR_ROW_H : e->separator ? LINE_H : ROW_H);
 }
 

@@ -21,6 +21,7 @@ static bool unwanted(const wchar_t *label) {
     static const wchar_t *names[] = {
         L"Abrir con", L"Open with", L"Abrir en Terminal", L"Open in Terminal",
         L"Ejecutar como administrador", L"Run as administrator",
+        L"Desanclar de la barra de tareas", L"Unpin from taskbar",
     };
     size_t len = wcslen(label);
     while (len && (label[len - 1] == L'.' || label[len - 1] == L'\x2026')) len--;
