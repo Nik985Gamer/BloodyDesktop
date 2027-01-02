@@ -7,8 +7,12 @@
 
 enum { MENU_CHECKED = 1, MENU_DISABLED = 2, MENU_BAR = 4, MAX_ENTRIES = 300, MAX_BAR = 6,
        EXT_FIRST = 0x1000, EXT_LAST = 0x6FFF, HANDLER_FIRST = 0x7000, PACKAGED_FIRST = 0x7100,
-       BAR_ID = 0x7F00, CODE_ID = 0x7E00, HIDDEN = -2, MAX_PATHS = 32000, MENU_W = 330, ROW_H = 32, LINE_H = 9, BAR_ROW_H = 54 };
+       BAR_ID = 0x7F00, CODE_ID = 0x7E00, HIDDEN = -2, MAX_PATHS = 32000, MENU_W = 330, ROW_H = 36, LINE_H = 9, BAR_ROW_H = 54 };
 enum { EXT_NONE, EXT_SELECTION, EXT_BACKGROUND };
+
+#define MENU_MARGIN_H 8
+#define MENU_MARGIN_V 4
+#define MENU_PADDING_V 6
 
 // parent: index of the submenu entry this one belongs to, or -1.
 struct entry {
@@ -127,7 +131,7 @@ static void draw_entry(const DRAWITEMSTRUCT *d) {
     }
     bool off = e->flags & MENU_DISABLED;
     if ((d->itemState & ODS_SELECTED) && !off) {
-        RECT back = { r.left + scaled(4), r.top + 1, r.right - scaled(4), r.bottom - 1 };
+        RECT back = {r.left + scaled(MENU_MARGIN_H), r.top + scaled(MENU_MARGIN_V), r.right - scaled(MENU_MARGIN_H), r.bottom - scaled(MENU_MARGIN_V)};
         rounded(dc, back, RGB(62, 62, 62));
     }
     SetBkMode(dc, TRANSPARENT);
@@ -238,7 +242,7 @@ static UINT track(HWND owner) {
     bar_cell = -1;
     bar_selected = false;
     bar_window = NULL;
-    int height = scaled(8);
+    int height = scaled(MENU_PADDING_V * 2);
     for (int i = 0; i < entry_count; i++) {
         if (entries[i].flags & MENU_BAR) {
             if (bar_count < MAX_BAR) bar[bar_count++] = i;
