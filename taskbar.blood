@@ -1,0 +1,72 @@
+/// The taskbar, built as its own program (`BloodyTaskbar.exe`). `win/taskbar.c` finds the
+/// pinned apps and open windows and paints; this decides which buttons there are.
+namespace bloodydesktop.taskbar
+
+const BAR_QUIT: u32 = 0
+
+pub extern service Taskbar {
+    /// Creates the bar at the bottom of the screen; false if one is already running.
+    fn create() -> bool = "bd_bar_create"
+    /// Waits until the buttons must be rebuilt, or returns `BAR_QUIT`.
+    fn next() -> u32 = "bd_bar_next"
+    /// "id\tprogram" lines for the apps pinned to Windows' taskbar, in order.
+    fn pins(mut out: [u8]) -> u32 = "bd_bar_pins"
+    /// "window\tid\tprogram" lines for the open windows.
+    fn windows(mut out: [u8]) -> u32 = "bd_bar_windows"
+    fn begin() = "bd_bar_begin"
+    /// A button: the number of its pin, or -1.
+    fn button(pin: i32) = "bd_bar_button"
+    /// A window of the last button.
+    fn window(handle: u64) = "bd_bar_window"
+    fn done() = "bd_bar_done"
+}
+
+fn read_pins() -> Vec<bloodydesktop.Pin> needs { Taskbar } {
+    let buf = Vec.filled(65536, 0u8)
+    let n = Taskbar.pins(mut buf)
+    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+    let pins: Vec<bloodydesktop.Pin> = []
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 2 { continue }
+        pins.push(bloodydesktop.Pin { aumid: parts[0].clone(), exe: parts[1].clone() })
+    }
+    pins
+}
+
+fn read_windows() -> Vec<bloodydesktop.Window> needs { Taskbar } {
+    let buf = Vec.filled(131072, 0u8)
+    let n = Taskbar.windows(mut buf)
+    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+    let windows: Vec<bloodydesktop.Window> = []
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 3 { continue }
+        let handle = std.num.parse_u64(parts[0]) ?? 0
+        windows.push(bloodydesktop.Window { handle, aumid: parts[1].clone(), exe: parts[2].clone() })
+    }
+    windows
+}
+
+fn show_buttons() needs { Taskbar } {
+    let pins = read_pins()
+    let windows = read_windows()
+    let groups = bloodydesktop.group_windows(pins.view_of(), windows.view_of())
+    Taskbar.begin()
+    for group in groups {
+        Taskbar.button(group.pin)
+        for handle in group.windows { Taskbar.window(handle) }
+    }
+    Taskbar.done()
+}
+
+pub fn main() -> u8 {
+    provide { Taskbar } {
+        if !Taskbar.create() { return 2 }
+        loop {
+            if Taskbar.next() == BAR_QUIT { break }
+            show_buttons()
+        }
+        0
+    }
+}

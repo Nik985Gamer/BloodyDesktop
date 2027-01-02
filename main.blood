@@ -4,15 +4,10 @@ namespace bloodydesktop
 const EV_QUIT: u32 = 0
 const EV_OPEN: u32 = 1
 const EV_DROP: u32 = 2
-const EV_BUTTON: u32 = 3
-const EV_LAYOUT: u32 = 4
-const EV_MENU: u32 = 5
-const EV_RENAMED: u32 = 6
-const EV_COMMAND: u32 = 7
-const BTN_FILES: i32 = 0
-const BTN_TASKS: i32 = 1
-const BTN_REFRESH: i32 = 2
-const BTN_QUIT: i32 = 3
+const EV_LAYOUT: u32 = 3
+const EV_MENU: u32 = 4
+const EV_RENAMED: u32 = 5
+const EV_COMMAND: u32 = 6
 
 /// Where the layout and the view options are kept.
 struct Files {
@@ -461,11 +456,6 @@ pub fn main() -> u8 {
                 run_command(mut d, a.to_u64().to_u32(), target, Cell { col: 0, row: 0 }, files)
             } else if event == EV_RENAMED {
                 finish_rename(mut d, a.to_u64(), files)
-            } else if event == EV_BUTTON {
-                if a == BTN_FILES { open("explorer.exe") }
-                if a == BTN_TASKS { open("taskmgr.exe") }
-                if a == BTN_REFRESH { reload(mut d, files) }
-                if a == BTN_QUIT { break }
             }
         }
         0

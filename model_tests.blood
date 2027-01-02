@@ -139,3 +139,37 @@ test "an imported place keeps its side of the screen" {
     assert anchored(12, 25, 4) == 3
     assert anchored(13, 25, 4) == 0
 }
+
+test "windows are grouped under their pinned app" {
+    let pins: Vec<Pin> = [
+        Pin { aumid: "Chrome", exe: "C:\\chrome.exe" },
+        Pin { aumid: "", exe: "C:\\Code.exe" },
+    ]
+    let windows: Vec<Window> = [
+        Window { handle: 1, aumid: "", exe: "c:\\code.exe" },
+        Window { handle: 2, aumid: "Chrome", exe: "C:\\chrome.exe" },
+        Window { handle: 3, aumid: "Chrome.App.mail", exe: "C:\\chrome.exe" },
+        Window { handle: 4, aumid: "", exe: "C:\\notepad.exe" },
+        Window { handle: 5, aumid: "", exe: "C:\\notepad.exe" },
+    ]
+    let groups = group_windows(pins.view_of(), windows.view_of())
+    assert groups.len() == 4
+    assert groups[0].windows.len() == 1
+    assert groups[1].windows.len() == 1
+    assert groups[2].pin == -1
+    assert groups[3].windows.len() == 2
+}
+
+test "pinned apps keep their button while closed" {
+    let pins: Vec<Pin> = [Pin { aumid: "", exe: "C:\\a.exe" }]
+    let windows: Vec<Window> = []
+    let groups = group_windows(pins.view_of(), windows.view_of())
+    assert groups.len() == 1
+    assert groups[0].pin == 0
+    assert groups[0].windows.len() == 0
+}
+
+test "a line from Windows keeps its empty fields" {
+    assert "12\tChrome\t".split("\t").len() == 3
+    assert "\tC:\\a.exe".split("\t").len() == 2
+}

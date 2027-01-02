@@ -19,18 +19,16 @@
 #include <knownfolders.h>
 #include <wincodec.h>
 
-enum { EV_QUIT, EV_OPEN, EV_DROP, EV_BUTTON, EV_LAYOUT, EV_MENU, EV_RENAMED, EV_COMMAND };
+enum { EV_QUIT, EV_OPEN, EV_DROP, EV_LAYOUT, EV_MENU, EV_RENAMED, EV_COMMAND };
 // Command ids, as numbered in menu.blood.
 enum { CMD_REFRESH = 20, CMD_PASTE = 21, CMD_PASTE_LINK = 22, CMD_UNDO = 24, CMD_REDO = 25, CMD_PASTE_INTO = 23, CMD_TERMINAL = 42,
        CMD_OPEN_WITH = 51, CMD_RUN_AS_ADMIN = 52, CMD_OPEN_LOCATION = 53,
        CMD_CUT = 54, CMD_COPY = 55, CMD_RENAME = 56, CMD_DELETE = 57, CMD_COMPRESS = 58,
        CMD_COPY_PATH = 59, CMD_PROPERTIES = 60, CMD_DELETE_FOREVER = 62, CMD_EMPTY_BIN = 63 };
 enum { WM_FILES_CHANGED = WM_APP + 1, WM_RENAME_DONE = WM_APP + 2, RELOAD_TIMER = 3, TRIM_TIMER = 4 };
-enum { IDLE_TIMER = 1, CLOCK_TIMER = 2, BAR_H = 40, BUTTONS = 4, MAX_EVENTS = 16 };
+enum { IDLE_TIMER = 1, MAX_EVENTS = 16, WM_QUIT_DESKTOP = WM_APP + 3 };
 enum { TILE_W = 320, TILE_H = 192 };  // the only paint buffer, whatever is repainted
 enum mode { IDLE, PRESSED, DRAGGING, BAND };
-
-static const wchar_t *BUTTON_TEXT[BUTTONS] = { L"Explorador", L"Tareas", L"Actualizar", L"Salir" };
 
 // ox/oy: position before a drag. was: selected before the selection box started.
 struct icon { wchar_t *label, *path; long long stamp; HBITMAP image; int x, y, ox, oy; bool selected, was; };
@@ -232,58 +230,30 @@ static void paint_icon(HDC dc, int i) {
     DrawTextW(dc, icons[i].label, -1, &text, flags);
 }
 
-static RECT button_rect(int i, const RECT *client) {
-    RECT r = { scaled(8 + i * 104), client->bottom - scaled(BAR_H - 6),
-               scaled(104 + i * 104), client->bottom - scaled(6) };
-    return r;
-}
-
-static void paint_bar(HDC dc, const RECT *client) {
-    RECT bar = { 0, client->bottom - scaled(BAR_H), client->right, client->bottom };
-    HBRUSH back = CreateSolidBrush(RGB(28, 28, 32));
-    HBRUSH button = CreateSolidBrush(RGB(55, 55, 62));
-    FillRect(dc, &bar, back);
-    SetTextColor(dc, RGB(255, 255, 255));
-    for (int i = 0; i < BUTTONS; i++) {
-        RECT r = button_rect(i, client);
-        FillRect(dc, &r, button);
-        DrawTextW(dc, BUTTON_TEXT[i], -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-    wchar_t clock[32] = L"";
-    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, NULL, NULL, clock, 32);
-    RECT r = { client->right - scaled(120), bar.top, client->right - scaled(12), bar.bottom };
-    DrawTextW(dc, clock, -1, &r, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    DeleteObject(button);
-    DeleteObject(back);
-}
-
 // Draws everything that falls inside `area`.
-static void paint_area(HDC dc, HDC wall, const RECT *client, const RECT *area) {
+static void paint_area(HDC dc, HDC wall, const RECT *area) {
     RECT hit;
-    int bar_top = client->bottom - scaled(BAR_H);
-    if (area->top < bar_top) {
-        if (wallpaper)
-            BitBlt(dc, area->left, area->top, area->right - area->left, area->bottom - area->top,
-                   wall, area->left, area->top, SRCCOPY);
-        else
-            FillRect(dc, area, GetSysColorBrush(COLOR_DESKTOP));
-        // Dragged icons go on top of the others.
-        for (int pass = 0; pass < 2; pass++) {
-            for (int i = 0; i < icon_count; i++) {
-                bool lifted = mode == DRAGGING && icons[i].selected;
-                RECT r = icon_rect(i);
-                if (lifted == (pass == 1) && IntersectRect(&hit, &r, area)) paint_icon(dc, i);
-            }
-        }
-        if (mode == BAND && IntersectRect(&hit, &band, area)) {
-            blend(dc, hit.left, hit.top, hit.right - hit.left, hit.bottom - hit.top, tint, 1);
-            HBRUSH frame = CreateSolidBrush(RGB(0, 120, 215));
-            FrameRect(dc, &band, frame);
-            DeleteObject(frame);
+    if (wallpaper)
+        BitBlt(dc, area->left, area->top, area->right - area->left, area->bottom - area->top,
+               wall, area->left, area->top, SRCCOPY);
+    else
+        FillRect(dc, area, GetSysColorBrush(COLOR_DESKTOP));
+    // Dragged icons go on top of the others.
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < icon_count; i++) {
+            bool lifted = mode == DRAGGING && icons[i].selected;
+            RECT r = icon_rect(i);
+            if (lifted == (pass == 1) && IntersectRect(&hit, &r, area)) paint_icon(dc, i);
         }
     }
-    if (area->bottom > bar_top) paint_bar(dc, client);
+    if (mode == BAND && IntersectRect(&hit, &band, area)) {
+        blend(dc, hit.left, hit.top, hit.right - hit.left, hit.bottom - hit.top, tint, 1);
+        HBRUSH frame = CreateSolidBrush(RGB(0, 120, 215));
+        FrameRect(dc, &band, frame);
+        DeleteObject(frame);
+    }
 }
+
 
 // Repaints the invalid region tile by tile through one small buffer.
 static void paint(HWND hwnd) {
@@ -300,12 +270,10 @@ static void paint(HWND hwnd) {
     HGDIOBJ old_wall = NULL;
     SetBkMode(dc, TRANSPARENT);
 
-    if (dirty.top < client.bottom - scaled(BAR_H)) {
-        need_wallpaper(client.right, client.bottom);
-        if (wallpaper) {
-            old_wall = SelectObject(wall, wallpaper);
-            SetTimer(hwnd, IDLE_TIMER, 3000, NULL);  // unmap it once things are quiet
-        }
+    need_wallpaper(client.right, client.bottom);
+    if (wallpaper) {
+        old_wall = SelectObject(wall, wallpaper);
+        SetTimer(hwnd, IDLE_TIMER, 3000, NULL);  // unmap it once things are quiet
     }
     for (int y = dirty.top; y < dirty.bottom; y += TILE_H) {
         for (int x = dirty.left; x < dirty.right; x += TILE_W) {
@@ -313,7 +281,7 @@ static void paint(HWND hwnd) {
                           y + TILE_H < dirty.bottom ? y + TILE_H : dirty.bottom };
             if (!RectVisible(screen, &tile)) continue;
             SetViewportOrgEx(dc, -tile.left, -tile.top, NULL);
-            paint_area(dc, wall, &client, &tile);
+            paint_area(dc, wall, &tile);
             SetViewportOrgEx(dc, 0, 0, NULL);
             BitBlt(screen, tile.left, tile.top, tile.right - tile.left, tile.bottom - tile.top,
                    dc, 0, 0, SRCCOPY);
@@ -344,35 +312,7 @@ static void trim_memory(void) {
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }
 
-// Icons are drawn as premultiplied alpha. Some come without it (bright speckles) or with
-// no alpha at all, so they are put right here.
-static void fix_alpha(HBITMAP image) {
-    BITMAP b;
-    if (!image || !GetObjectW(image, sizeof b, &b) || b.bmBitsPixel != 32 || b.bmWidth <= 0 ||
-        b.bmWidth > 512 || abs(b.bmHeight) > 512)
-        return;
-    int w = b.bmWidth, h = abs(b.bmHeight);
-    BITMAPINFO info = { .bmiHeader = { sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB, 0, 0, 0, 0, 0 } };
-    uint8_t *pixels = malloc((size_t)w * h * 4);
-    HDC dc = GetDC(NULL);
-    if (pixels && GetDIBits(dc, image, 0, (UINT)h, pixels, &info, DIB_RGB_COLORS) == h) {
-        bool any_alpha = false, straight = false;
-        for (uint8_t *p = pixels, *end = pixels + (size_t)w * h * 4; p < end; p += 4) {
-            if (p[3]) any_alpha = true;
-            if (p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) straight = true;
-        }
-        if (straight) {
-            for (uint8_t *p = pixels, *end = pixels + (size_t)w * h * 4; p < end; p += 4) {
-                if (!any_alpha) p[3] = 255;
-                else
-                    for (int k = 0; k < 3; k++) p[k] = (uint8_t)((p[k] * p[3] + 127) / 255);
-            }
-            SetDIBits(dc, image, 0, (UINT)h, pixels, &info, DIB_RGB_COLORS);
-        }
-    }
-    ReleaseDC(NULL, dc);
-    free(pixels);
-}
+#include "alpha.inc"
 
 #include "menu.inc"
 #include "windows.inc"
@@ -514,15 +454,6 @@ static void stretch_band(POINT p) {
 
 static void mouse_down(HWND hwnd, POINT p, bool ctrl) {
     SetFocus(hwnd);
-    RECT client;
-    GetClientRect(hwnd, &client);
-    for (int i = 0; i < BUTTONS; i++) {
-        RECT r = button_rect(i, &client);
-        if (PtInRect(&r, p)) {
-            push(EV_BUTTON, i, 0);
-            return;
-        }
-    }
     int i = icon_at(p);
     press = p;
     if (i >= 0) {
@@ -643,6 +574,7 @@ static void key_down(WPARAM key) {
         if (key == 'V') command(CMD_PASTE);
         if (key == 'Z') command(shift ? CMD_REDO : CMD_UNDO);
         if (key == 'Y') command(CMD_REDO);
+        if (key == 'Q') DestroyWindow(window);  // quit, also without the taskbar
     } else if (key == VK_DELETE) {
         command(shift ? CMD_DELETE_FOREVER : CMD_DELETE);
     } else if (key == VK_F2) {
@@ -657,12 +589,6 @@ static void key_down(WPARAM key) {
         for (int i = 0; i < icon_count; i++)
             if (icons[i].selected) push(EV_OPEN, i, 0);  // at most MAX_EVENTS at once
     }
-}
-
-static int client_height(HWND hwnd) {
-    RECT r;
-    GetClientRect(hwnd, &r);
-    return r.bottom;
 }
 
 // Tells us when something on either Desktop changes.
@@ -719,7 +645,7 @@ static LRESULT CALLBACK desktop_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         break;
     case WM_RBUTTONDOWN: right_down(hwnd, p); return 0;
     case WM_RBUTTONUP:
-        if (mode == IDLE && p.y < client_height(hwnd) - scaled(BAR_H)) open_menu(icon_at(p), p);
+        if (mode == IDLE) open_menu(icon_at(p), p);
         return 0;
     case WM_MOUSELEAVE: hover(-1); return 0;
     case WM_MEASUREITEM:
@@ -752,12 +678,6 @@ static LRESULT CALLBACK desktop_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         } else if (wp == IDLE_TIMER && mode == IDLE && wall_map) {
             KillTimer(hwnd, IDLE_TIMER);
             unmap_wallpaper();
-        } else if (wp == CLOCK_TIMER) {
-            RECT r;
-            GetClientRect(hwnd, &r);
-            r.left = r.right - scaled(130);
-            r.top = r.bottom - scaled(BAR_H);
-            InvalidateRect(hwnd, &r, FALSE);
         }
         return 0;
     case WM_DISPLAYCHANGE:
@@ -769,9 +689,30 @@ static LRESULT CALLBACK desktop_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (wp != SPI_SETDESKWALLPAPER) push(EV_LAYOUT, 0, 0);
         }
         break;
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_QUIT_DESKTOP: DestroyWindow(hwnd); return 0;
+    case WM_DESTROY: {
+        HWND taskbar = FindWindowW(L"BloodyTaskbar", NULL);
+        if (taskbar) PostMessageW(taskbar, WM_CLOSE, 0, 0);
+        PostQuitMessage(0);
+        return 0;
+    }
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// The taskbar is a program of its own, next to this one.
+static void start_taskbar(void) {
+    wchar_t path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH - 20);
+    if (!n || n >= MAX_PATH - 20 || FindWindowW(L"BloodyTaskbar", NULL)) return;
+    wcscpy(PathFindFileNameW(path), L"BloodyTaskbar.exe");
+    STARTUPINFOW start = { .cb = sizeof start };
+    PROCESS_INFORMATION process;
+    if (CreateProcessW(path, NULL, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &start,
+                       &process)) {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
 }
 
 bool bd_win_create(void) {
@@ -804,7 +745,7 @@ bool bd_win_create(void) {
     if (window == NULL) return false;
     fit_work_area(window);
     watch_desktops();
-    SetTimer(window, CLOCK_TIMER, 1000, NULL);
+    start_taskbar();
     FreeConsole();  // the shell should not leave a terminal window behind
     return true;
 }
@@ -813,7 +754,7 @@ void bd_win_area(uint32_t *w, uint32_t *h, uint32_t *out_dpi) {
     RECT r = { 0 };
     GetClientRect(window, &r);
     *w = (uint32_t)r.right;
-    *h = r.bottom > scaled(BAR_H) ? (uint32_t)(r.bottom - scaled(BAR_H)) : 0;
+    *h = (uint32_t)r.bottom;
     *out_dpi = dpi;
 }
 

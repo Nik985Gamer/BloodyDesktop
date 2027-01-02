@@ -24,19 +24,19 @@ Dibuja con GDI (sin GPU ni librería `ui`) para gastar poca memoria. La lógica 
 - Se actualiza solo cuando cambia el Escritorio.
 - Del menú de Windows 11 faltan **Compartir**, **Anclar a Inicio** y **Deshacer**.
 - Guarda las posiciones en `%APPDATA%\BloodyDesktop\positions.txt`.
-- Barra mínima: Explorador, Tareas, Actualizar, Salir y reloj.
+- Barra de tareas en un programa aparte, `BloodyTaskbar.exe`: apps ancladas en Windows, apps abiertas con sus ventanas agrupadas, y reloj. Clic abre, cambia o minimiza; con varias ventanas muestra la lista. Clic derecho: Administrador de tareas y Salir.
 
 ## Memoria
 
 El fondo se decodifica una vez a `%LOCALAPPDATA%\BloodyDesktop\wallpaper.bin` y se lee desde ese archivo mapeado, sin ocupar memoria privada. La pantalla se repinta por trozos con un solo búfer pequeño. Para medir:
 
 ```powershell
-Get-Process BloodyDesktop | Format-Table @{n='WorkingSet MB';e={$_.WorkingSet64/1MB}}, @{n='Privada MB';e={$_.PrivateMemorySize64/1MB}}
+Get-Process BloodyDesktop, BloodyTaskbar | Format-Table @{n='WorkingSet MB';e={$_.WorkingSet64/1MB}}, @{n='Privada MB';e={$_.PrivateMemorySize64/1MB}}
 ```
 
 ## Qué falta
 
-Flecha de acceso directo, arrastrar archivos hacia o desde otras ventanas, menú Inicio, lista de ventanas, bandeja del sistema, varios monitores.
+Flecha de acceso directo, arrastrar archivos hacia o desde otras ventanas, menú Inicio, miniaturas y anclar/desanclar en la barra, bandeja del sistema, varios monitores.
 
 ## Compilar (en Windows 10/11 x86-64)
 
@@ -48,11 +48,13 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Version 0.0.30
 # Abre una terminal nueva, dentro de este proyecto:
 blood test
 blood build bloodydesktop.main -o BloodyDesktop.exe
+blood build bloodydesktop.taskbar.main -o BloodyTaskbar.exe
+# o las dos con: powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
 ## Probar sin tocar nada
 
-Ejecuta `.\BloodyDesktop.exe` con Explorer funcionando: tapa los iconos de Explorer y deja su barra de tareas. Ciérralo con **Salir**.
+Ejecuta `.\BloodyDesktop.exe` con Explorer funcionando: tapa los iconos de Explorer y abre su barra encima de la de Windows. Ciérralo con clic derecho en la barra y **Salir de BloodyDesktop** (o `Ctrl+Q` en el escritorio).
 
 ## Usarlo como shell (solo cuando la prueba anterior funcione)
 
@@ -81,6 +83,8 @@ Después cierra sesión. Si la pantalla se queda vacía, ejecuta `explorer.exe` 
 | `model.blood` | Lógica sin Windows (ordenar, colocar, intercambiar), probada en `model_tests.blood` |
 | `menu.blood` | Opciones del menú contextual |
 | `win32.blood`, `win/shell.c` | Ventana Win32: pintado, iconos, ratón y fondo |
+| `taskbar.blood`, `win/taskbar.c` | Barra de tareas |
+| `win/alpha.inc` | Corrección de transparencia de iconos |
 | `win/apps.inc` | Lista "Abrir con" y comandos de aplicaciones empaquetadas |
 | `win/history.inc` | Deshacer y rehacer |
 | `win/menu.inc` | Dibujo del menú, extensiones y operaciones de archivos |

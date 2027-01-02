@@ -312,3 +312,57 @@ pub fn anchored(at: u32, from: u32, to: u32) -> u32 {
     }
     std.num.min(at, to - 1)
 }
+
+/// An app pinned to the taskbar: its app id and program, either of which may be empty.
+pub struct Pin {
+    pub aumid: str
+    pub exe: str
+}
+
+/// An open window.
+pub struct Window {
+    pub handle: u64
+    pub aumid: str
+    pub exe: str
+}
+
+/// One taskbar button. `pin` is the number of the pinned app, or -1.
+pub struct Group {
+    pub pin: i32
+    pub aumid: str
+    pub exe: str
+    pub windows: Vec<u64>
+}
+
+fn same_name(a: str, b: str) -> bool {
+    !a.is_empty() && std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+/// Whether a window belongs to the app with this id and program. The id decides; the
+/// program only counts when one of the two has no id.
+pub fn belongs(w: Window, aumid: str, exe: str) -> bool {
+    if same_name(w.aumid, aumid) { return true }
+    same_name(w.exe, exe) && (w.aumid.is_empty() || aumid.is_empty())
+}
+
+/// The buttons: every pinned app first, then the other open apps, each with its windows.
+pub fn group_windows(pins: [Pin], windows: [Window]) -> Vec<Group> {
+    let groups: Vec<Group> = []
+    for i in 0..pins.len {
+        groups.push(Group { pin: i.to_u32().to_i32(), aumid: pins[i].aumid.clone(), exe: pins[i].exe.clone(), windows: [] })
+    }
+    for i in 0..windows.len {
+        let at = groups.len()
+        for g in 0..groups.len() {
+            if belongs(windows[i], groups[g].aumid, groups[g].exe) {
+                at = g
+                break
+            }
+        }
+        if at == groups.len() {
+            groups.push(Group { pin: -1, aumid: windows[i].aumid.clone(), exe: windows[i].exe.clone(), windows: [] })
+        }
+        groups[at].windows.push(windows[i].handle)
+    }
+    groups
+}
