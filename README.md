@@ -2,17 +2,27 @@
 
 Un escritorio para Windows escrito en [Blood](https://github.com/anomalyco/blood), pensado como reemplazo de `explorer.exe`.
 
-**Estado: primer prototipo. Todavía no se ha ejecutado en Windows.** En Linux pasa `blood check`, `blood lint` y las pruebas de la lógica, genera el código intermedio para Windows, y `win/shell.c` compila con MinGW. Falta compilarlo con las herramientas de Windows, enlazarlo y verlo en pantalla.
+Dibuja con GDI (sin GPU ni librería `ui`) para gastar poca memoria. La lógica está en Blood; `win/shell.c` solo crea la ventana y pinta.
 
 ## Qué hace
 
-- Dibuja el fondo de pantalla actual en el monitor principal, detrás de las demás ventanas.
-- Muestra los archivos de tu Escritorio y del Escritorio público. Un clic los abre.
-- Tiene una barra mínima: Explorador, Tareas, Actualizar, Salir y reloj.
+- Muestra el fondo de pantalla del monitor principal, detrás de las demás ventanas.
+- Muestra los archivos de tu Escritorio y del Público con sus iconos.
+- Doble clic (o `Enter`) abre. Arrastrar un icono lo cambia de sitio; si la casilla está ocupada, se intercambian.
+- Guarda las posiciones en `%APPDATA%\BloodyDesktop\positions.txt`.
+- Barra mínima: Explorador, Tareas, Actualizar, Salir y reloj.
+
+## Memoria
+
+El fondo de pantalla solo se mantiene en memoria mientras se repinta y se libera a los 3 segundos. Para medir:
+
+```powershell
+Get-Process BloodyDesktop | Format-Table @{n='WorkingSet MB';e={$_.WorkingSet64/1MB}}, @{n='Privada MB';e={$_.PrivateMemorySize64/1MB}}
+```
 
 ## Qué falta
 
-Iconos reales de cada archivo, menú contextual, arrastrar y soltar, menú Inicio, lista de ventanas abiertas, bandeja del sistema, varios monitores y actualización automática al cambiar el Escritorio (usa **Actualizar**).
+Menú contextual, flecha de acceso directo, selección múltiple, arrastrar archivos hacia o desde otras ventanas, menú Inicio, lista de ventanas, bandeja del sistema, varios monitores y actualización automática al cambiar el Escritorio (usa **Actualizar**).
 
 ## Compilar (en Windows 10/11 x86-64)
 
@@ -53,6 +63,6 @@ Después cierra sesión. Si la pantalla se queda vacía, ejecuta `explorer.exe` 
 
 | Archivo | Contenido |
 |---|---|
-| `main.blood` | Ventana, dibujo y eventos |
-| `model.blood` | Lógica sin Windows (filtrar, ordenar, columnas) y sus pruebas en `model_tests.blood` |
-| `win32.blood`, `win/shell.c` | Las pocas llamadas Win32 que Blood no ofrece |
+| `main.blood` | Carga de iconos, eventos y guardado de posiciones |
+| `model.blood` | Lógica sin Windows (ordenar, colocar, intercambiar), probada en `model_tests.blood` |
+| `win32.blood`, `win/shell.c` | Ventana Win32: pintado, iconos, ratón y fondo |

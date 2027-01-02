@@ -1,29 +1,33 @@
 namespace bloodydesktop
 
-pub const TITLE: str = "BloodyDesktop"
-pub const CELL_W: f32 = 104.0
-pub const CELL_H: f32 = 92.0
-pub const BAR_H: f32 = 44.0
+// Size of one grid cell and of an icon at 96 DPI.
+const CELL_W: u32 = 92
+const CELL_H: u32 = 96
+const ICON: u32 = 48
 
-@derive(Copy, Eq)
-pub enum Msg {
-    Ignore
-    Tick
-    Refresh
-    Quit
-    Open(u64)
-    FileManager
-    TaskManager
-}
+// Events and bar buttons, as numbered in `win/shell.c`.
+const EV_QUIT: u32 = 0
+const EV_OPEN: u32 = 1
+const EV_DROP: u32 = 2
+const EV_BUTTON: u32 = 3
+const EV_LAYOUT: u32 = 4
+const BTN_FILES: i32 = 0
+const BTN_TASKS: i32 = 1
+const BTN_REFRESH: i32 = 2
+const BTN_QUIT: i32 = 3
 
-pub struct State {
-    pub items: Vec<Item> = []
-    pub clock: str = ""
-    pub wallpaper: ui.ImageId = ui.ImageId { raw: 0 }
+/// The icons on screen and the grid they sit in.
+struct Desktop {
+    items: Vec<Item> = []
+    cells: Vec<Cell> = []
+    cell_w: u32 = 92
+    cell_h: u32 = 96
+    cols: u32 = 1
+    rows: u32 = 1
 }
 
 /// Reads the user's and the public Desktop folders.
-pub fn load_items() -> Vec<Item> needs { Win32, std.sys.Fs } {
+fn load_items() -> Vec<Item> needs { Win32, std.sys.Fs } {
     let items: Vec<Item> = []
     for which in 0..2u32 {
         let buf = Vec.filled(4096, 0u8)
@@ -45,69 +49,53 @@ pub fn load_items() -> Vec<Item> needs { Win32, std.sys.Fs } {
     items
 }
 
-/// The local time as HH:MM, or empty if the time zone is unknown.
-pub fn clock_text() -> str needs { std.sys.Clock } {
-    let now = std.time.Timestamp { ns: std.time.wall_ns() }
-    let local = try std.time.local(now)
-    match local {
-        .Ok(t) => std.time.format_civil(t, "%H:%M"),
-        .Err(_) => "",
+/// Reads the Desktop again and hands every icon to the window.
+fn reload(mut d: Desktop, positions: str) needs { Win32, std.sys.Fs } {
+    let w: u32 = 0
+    let h: u32 = 0
+    let dpi: u32 = 96
+    Win32.area(mut w, mut h, mut dpi)
+    d.cell_w = CELL_W * dpi / 96
+    d.cell_h = CELL_H * dpi / 96
+    d.cols = std.num.max(w / d.cell_w, 1)
+    d.rows = std.num.max(h / d.cell_h, 1)
+    d.items = load_items()
+    let text = std.sys.Fs.read_text(positions) ?? ""
+    d.cells = arrange(d.items.view_of(), parse_positions(text), d.cols, d.rows)
+    Win32.clear(d.cell_w, d.cell_h, ICON * dpi / 96)
+    for i in 0..d.items.len() {
+        let label = std.bytes.of_str(d.items[i].label)
+        let path = std.bytes.of_str(d.items[i].path)
+        let x = (d.cells[i].col * d.cell_w).to_i32()
+        let y = (d.cells[i].row * d.cell_h).to_i32()
+        Win32.add(label, path, x, y)
     }
 }
 
-pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let screen = v.vp()
-    let back = v.style(ui.Style { bg: .Some(t.bg) })
-    v.stack("root", ui.Box { h: .Fill, style: back }) { mut v =>
-        if !s.wallpaper.is_none() {
-            v.image("wallpaper", screen, s.wallpaper)
-        }
-        v.col("front", ui.Box { h: .Fill }) { mut v =>
-            icons(s, mut v, screen.h - BAR_H - 16.0)
-            v.space()
-            bar(s, mut v)
-        }
+/// Snaps a dropped icon to the grid, moves what was there and saves the layout.
+fn drop_icon(mut d: Desktop, i: u64, x: i32, y: i32, positions: str) needs { Win32, std.sys.Fs, std.sys.Stdio } {
+    if i >= d.items.len() { return }
+    let target = cell_at(x, y, d.cell_w, d.cell_h, d.cols, d.rows)
+    move_to(mut d.cells, i, target)
+    for j in 0..d.cells.len() {
+        let px = (d.cells[j].col * d.cell_w).to_i32()
+        let py = (d.cells[j].row * d.cell_h).to_i32()
+        Win32.place(j.to_u32(), px, py)
+    }
+    let text = format_positions(d.items.view_of(), d.cells.view_of())
+    let saved = try std.sys.write_text(positions, text)
+    if saved is .Err(_) {
+        std.sys.Stdio.eprintln("BloodyDesktop: no se pudo guardar $positions")
     }
 }
 
-/// Icons fill a column from the top, then start the next one to the right.
-fn icons(s: State, mut v: ui.View<Msg>, height: f32) {
-    let t = ui.Theme.dark()
-    let rows = rows_for(height, CELL_H)
-    let count = s.items.len()
-    let cell = v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.surface), pad: ui.Insets.all(6.0) })
-    v.row("icons", ui.Box { gap: 4.0, pad: ui.Insets.all(8.0) }) { mut v =>
-        for c in 0..((count + rows - 1) / rows) {
-            v.col("column${c}", ui.Box { w: .Hug }) { mut v =>
-                for i in (c * rows)..std.num.min((c + 1) * rows, count) {
-                    let item_box = ui.Box { w: ui.Sizing.fixed(CELL_W), h: ui.Sizing.fixed(CELL_H), gap: 4.0, align: .Center, style: cell }
-                    v.col("item${i}", item_box) { mut v =>
-                        v.on_click(.Open(i))
-                        let glyph = if s.items[i].folder { "📁" } else { "📄" }
-                        let big = v.style(ui.Style { font: ui.Font.sized(34.0, ui.FACE_SEMIBOLD) })
-                        let small = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
-                        v.text("glyph", glyph, big)
-                        v.text("label", s.items[i].label, small)
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// A minimal taskbar, so the computer stays usable without Explorer.
-fn bar(s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let bg = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(6.0) })
-    v.row("bar", ui.Box { h: ui.Sizing.fixed(BAR_H), gap: 8.0, align: .Center, style: bg }) { mut v =>
-        v.button("files", "Explorador", .FileManager)
-        v.button("tasks", "Tareas", .TaskManager)
-        v.button("refresh", "Actualizar", .Refresh)
-        v.button("quit", "Salir", .Quit)
-        v.space()
-        v.text("clock", s.clock, ui.StyleId.none())
-    }
+/// `%APPDATA%\BloodyDesktop\positions.txt`, creating the folder.
+fn positions_file() -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var("APPDATA") ?? "."
+    let dir = "$base\\BloodyDesktop"
+    let made = try std.sys.Fs.make_dir_all(dir)
+    if made is .Err(_) { return "bloodydesktop-positions.txt" }
+    "$dir\\positions.txt"
 }
 
 fn open(target: str) needs { Win32, std.sys.Stdio } {
@@ -117,55 +105,32 @@ fn open(target: str) needs { Win32, std.sys.Stdio } {
     }
 }
 
-/// Decodes the wallpaper at screen size and uploads it to the window.
-fn load_wallpaper(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { Win32, ui.WindowHost } {
-    let w: u32 = 0
-    let h: u32 = 0
-    Win32.screen(mut w, mut h)
-    if w == 0 || h == 0 { return }
-    let pixels = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
-    if !Win32.wallpaper(mut pixels, w, h) { return }
-    let _ = r.with_window(ui.app.MAIN) { mut window =>
-        s.wallpaper = window.upload_image(pixels, w.to_u64(), h.to_u64())
-    }
-}
-
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, Win32 } {
-        let state = State { items: load_items(), clock: clock_text() }
-        let runner = ui.app.Runner.open<ui.app.Main, Msg>()
-        defer runner.close()
-        let attached = false
+    provide { std.sys.Host, Win32 } {
+        if !Win32.create() { return 2 }
+        let positions = positions_file()
+        let d = Desktop {}
+        reload(mut d, positions)
         loop {
-            let running = runner.next(
-                mut state,
-                { _, mut sh =>
-                    sh.window(ui.app.MAIN, TITLE, 1280.0, 720.0)
-                    sh.on_close(.Ignore)
-                    sh.every("clock", std.time.seconds(1), .Tick)
-                },
-                { _, s, mut v => draw(s, mut v) },
-                { mut s, move msg, mut cmds =>
-                    match msg {
-                        .Ignore => {}
-                        .Tick => s.clock = clock_text()
-                        .Refresh => s.items = load_items()
-                        .Quit => cmds.quit()
-                        .Open(i) => if i < s.items.len() { open(s.items[i].path) }
-                        .FileManager => open("explorer.exe")
-                        .TaskManager => open("taskmgr.exe")
-                    }
-                },
-            )
-            if !running { break }
-            if !attached {
-                if !runner.is_open(ui.app.MAIN) { return 2 }
-                let title = std.bytes.of_str(TITLE)
-                attached = Win32.attach(title)
-                if attached {
-                    load_wallpaper(mut runner, mut state)
-                    runner.invalidate_all()
-                }
+            let a: i32 = 0
+            let b: i32 = 0
+            let event = Win32.next(mut a, mut b)
+            if event == EV_QUIT { break }
+            if event == EV_OPEN {
+                let i = a.to_u64()
+                if i < d.items.len() { open(d.items[i].path) }
+            } else if event == EV_DROP {
+                // `a` is the icon; `b` packs the drop point as two 16-bit halves.
+                let x = (b & 0xffff)
+                let y = (b >> 16) & 0xffff
+                drop_icon(mut d, a.to_u64(), x, y, positions)
+            } else if event == EV_LAYOUT {
+                reload(mut d, positions)
+            } else if event == EV_BUTTON {
+                if a == BTN_FILES { open("explorer.exe") }
+                if a == BTN_TASKS { open("taskmgr.exe") }
+                if a == BTN_REFRESH { reload(mut d, positions) }
+                if a == BTN_QUIT { break }
             }
         }
         0

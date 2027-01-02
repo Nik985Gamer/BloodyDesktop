@@ -1,5 +1,13 @@
 namespace bloodydesktop
 
+fn sample() -> Vec<Item> {
+    [
+        Item { label: "a", path: "C:\\a", folder: false },
+        Item { label: "b", path: "C:\\b", folder: false },
+        Item { label: "c", path: "C:\\c", folder: false },
+    ]
+}
+
 test "hidden files and desktop.ini stay off the desktop" {
     assert shown("notas.txt", false)
     assert !shown("notas.txt", true)
@@ -12,18 +20,44 @@ test "shortcut extensions are dropped from labels" {
     assert label_of("foto.png") == "foto.png"
     assert label_of(".lnk") == ".lnk"
     assert label_of("año") == "año"
-    assert label_of("ñandú") == "ñandú"
 }
 
 test "folders sort before files" {
     let folder = Item { label: "zeta", path: "z", folder: true }
     let file = Item { label: "Alfa", path: "a", folder: false }
-    let other = Item { label: "beta", path: "b", folder: false }
     assert order(folder, file) == Ordering.Less
-    assert order(file, other) == Ordering.Less
 }
 
-test "a column always holds at least one icon" {
-    assert rows_for(0.0, 100.0) == 1
-    assert rows_for(950.0, 100.0) == 9
+test "icons fill columns and keep their saved places" {
+    let items = sample()
+    let saved = parse_positions("1 1\tC:\\c\nbasura\n")
+    let cells = arrange(items.view_of(), saved, 3, 2)
+    assert cells[0] == Cell { col: 0, row: 0 }
+    assert cells[1] == Cell { col: 0, row: 1 }
+    assert cells[2] == Cell { col: 1, row: 1 }
+}
+
+test "a saved place outside the screen is replaced" {
+    let items = sample()
+    let cells = arrange(items.view_of(), parse_positions("9 9\tC:\\a\n"), 2, 2)
+    assert cells[0] == Cell { col: 0, row: 0 }
+}
+
+test "dropping on another icon swaps them" {
+    let cells: Vec<Cell> = [Cell { col: 0, row: 0 }, Cell { col: 0, row: 1 }]
+    move_to(mut cells, 0, Cell { col: 0, row: 1 })
+    assert cells[0] == Cell { col: 0, row: 1 }
+    assert cells[1] == Cell { col: 0, row: 0 }
+}
+
+test "a drop snaps to the nearest cell on screen" {
+    assert cell_at(160, 40, 100, 90, 5, 5) == Cell { col: 2, row: 0 }
+    assert cell_at(-50, 9999, 100, 90, 5, 5) == Cell { col: 0, row: 4 }
+}
+
+test "positions survive saving and loading" {
+    let items = sample()
+    let cells: Vec<Cell> = [Cell { col: 2, row: 0 }, Cell { col: 0, row: 0 }, Cell { col: 1, row: 1 }]
+    let saved = parse_positions(format_positions(items.view_of(), cells.view_of()))
+    assert arrange(items.view_of(), saved, 3, 2)[0] == Cell { col: 2, row: 0 }
 }

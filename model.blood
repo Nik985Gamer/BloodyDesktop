@@ -8,6 +8,13 @@ pub struct Item {
     pub folder: bool
 }
 
+/// A position in the icon grid.
+@derive(Copy, Eq, Show)
+pub struct Cell {
+    pub col: u32
+    pub row: u32
+}
+
 /// Whether a directory entry belongs on the desktop.
 pub fn shown(name: str, hidden: bool) -> bool {
     !hidden && !name.is_empty() && !std.text.eq_ignore_ascii_case(name, "desktop.ini")
@@ -38,8 +45,89 @@ pub fn order(a: Item, b: Item) -> Ordering {
     x.cmp(y)
 }
 
-/// Icons per column for a given free height; always at least one.
-pub fn rows_for(height: f32, cell: f32) -> u64 {
-    if !(cell > 0.0) || !(height > cell) { return 1 }
-    (height / cell).to_u64()
+fn taken(cells: [Cell], cell: Cell) -> bool {
+    for c in cells { if c == cell { return true } }
+    false
+}
+
+/// The first unused cell, going down each column and then right.
+fn first_free(used: [Cell], cols: u32, rows: u32) -> Cell {
+    for col in 0..cols {
+        for row in 0..rows {
+            let cell = Cell { col, row }
+            if !taken(used, cell) { return cell }
+        }
+    }
+    Cell { col: cols - 1, row: rows - 1 }
+}
+
+/// A cell for every item: its saved one if it still fits the screen, else a free one.
+pub fn arrange(items: [Item], saved: Map<str, Cell>, cols: u32, rows: u32) -> Vec<Cell> {
+    let kept: Vec<Cell> = []
+    let wanted: Vec<Option<Cell>> = []
+    for item in items {
+        let choice: Option<Cell> = .None
+        if saved.lookup(item.path) is .Some(cell) {
+            if cell.col < cols && cell.row < rows && !taken(kept.view_of(), cell) {
+                kept.push(cell)
+                choice = .Some(cell)
+            }
+        }
+        wanted.push(choice)
+    }
+    let cells: Vec<Cell> = []
+    for choice in wanted {
+        if choice is .Some(cell) {
+            cells.push(cell)
+        } else {
+            let cell = first_free(kept.view_of(), cols, rows)
+            kept.push(cell)
+            cells.push(cell)
+        }
+    }
+    cells
+}
+
+/// Moves icon `i` to `target`; an icon already there takes the old place of `i`.
+pub fn move_to(mut cells: Vec<Cell>, i: u64, target: Cell) {
+    let from = cells[i]
+    for j in 0..cells.len() {
+        if j != i && cells[j] == target { cells[j] = from }
+    }
+    cells[i] = target
+}
+
+/// The cell nearest to an icon dropped with its corner at (`x`, `y`).
+pub fn cell_at(x: i32, y: i32, cell_w: u32, cell_h: u32, cols: u32, rows: u32) -> Cell {
+    Cell { col: nearest(x, cell_w, cols), row: nearest(y, cell_h, rows) }
+}
+
+fn nearest(at: i32, size: u32, count: u32) -> u32 {
+    if at <= 0 || size == 0 || count == 0 { return 0 }
+    let n = (at.to_u64() + size.to_u64() / 2) / size.to_u64()
+    std.num.min(n, count.to_u64() - 1).to_u32()
+}
+
+/// Saved positions are lines of `column row<TAB>path`. Bad lines are ignored.
+pub fn parse_positions(text: str) -> Map<str, Cell> {
+    let saved = Map.new<str, Cell>()
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 2 { continue }
+        let numbers = parts[0].split(" ")
+        if numbers.len() != 2 { continue }
+        let col = std.num.parse_u64(numbers[0]) ?? 100000
+        let row = std.num.parse_u64(numbers[1]) ?? 100000
+        if col >= 100000 || row >= 100000 { continue }
+        saved.insert(parts[1].clone(), Cell { col: col.to_u32(), row: row.to_u32() })
+    }
+    saved
+}
+
+pub fn format_positions(items: [Item], cells: [Cell]) -> str {
+    let out = ""
+    for i in 0..items.len {
+        out.push("${cells[i].col} ${cells[i].row}\t${items[i].path}\n")
+    }
+    out
 }

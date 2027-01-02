@@ -1,15 +1,19 @@
 namespace bloodydesktop
 
-/// The few Win32 calls that `ui` and `std` don't offer, implemented in `win/shell.c`.
+/// The Win32 window in `win/shell.c`. It paints what Blood tells it and reports events.
 pub extern service Win32 {
-    /// Turns our own window titled `title` into a borderless window kept behind all others.
-    fn attach(title: [u8]) -> bool = "bd_win_attach"
-    /// Size of the primary monitor's work area, in pixels.
-    fn screen(mut w: u32, mut h: u32) = "bd_win_screen"
+    /// Creates the desktop window behind all others.
+    fn create() -> bool = "bd_win_create"
+    /// Size of the icon area (work area minus the bar) in pixels, and the DPI.
+    fn area(mut w: u32, mut h: u32, mut dpi: u32) = "bd_win_area"
+    /// Waits for the next event; see the `EV_*` constants.
+    fn next(mut a: i32, mut b: i32) -> u32 = "bd_win_next"
+    /// Removes every icon and sets the size of a grid cell and of an icon.
+    fn clear(cell_w: u32, cell_h: u32, icon: u32) = "bd_win_clear"
+    fn add(label: [u8], path: [u8], x: i32, y: i32) = "bd_win_add"
+    fn place(index: u32, x: i32, y: i32) = "bd_win_place"
     /// Writes a Desktop folder path (0: the user's, 1: the public one) and returns its length.
     fn desktop_dir(which: u32, mut out: [u8]) -> u32 = "bd_win_desktop_dir"
-    /// Fills `rgba` (w * h * 4 bytes) with the current wallpaper, cropped to cover.
-    fn wallpaper(mut rgba: [u8], w: u32, h: u32) -> bool = "bd_win_wallpaper"
     /// Opens a file, folder, shortcut or program as Explorer would.
     fn open(target: [u8]) -> bool = "bd_win_open"
 }
