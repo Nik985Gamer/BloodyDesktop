@@ -27,7 +27,7 @@
 enum { BAR_QUIT, BAR_REFRESH };
 enum { BAR_H = 45, BUTTON_W = 48, ICON = 24, CLOCK_W = 96 };
 enum { MAX_PINS = 64, MAX_OPEN = 256, MAX_BUTTONS = 128, MAX_PER_BUTTON = 48, MAX_ICONS = 96 };
-enum { CLOCK_TIMER = 1, REFRESH_TIMER = 2, TRIM_TIMER = 3, LATE_TIMER = 4, WM_PUT_AWAY = WM_APP + 11, WM_APPBAR = WM_APP + 10,
+enum { CLOCK_TIMER = 1, REFRESH_TIMER = 2, TRIM_TIMER = 3, LATE_TIMER = 4, WM_PUT_AWAY = WM_APP + 11, HOVER_TIMER = 6, WATCH_TIMER = 7, CLOSE_TIMER = 8, WM_APPBAR = WM_APP + 10,
        WM_QUIT_DESKTOP = WM_APP + 3, MENU_TASKS = 1000, MENU_QUIT = 1001 };
 
 static const PROPERTYKEY AUMID_KEY = {
@@ -53,6 +53,7 @@ static int image_count;
 static int hot = -1;
 static HWND last_active;                   // the last app in front
 static bool helper_refused;                // the user said no to the permission prompt
+static HWND closing;                       // asked to close; it may want to ask something
 static bool refresh_wanted = true, refresh_pending, appbar, fullscreen;
 static RECT old_work_area;
 static int shown_minute = -1;
@@ -519,7 +520,7 @@ static void draw_row(const DRAWITEMSTRUCT *d) {
     SelectObject(d->hDC, old);
 }
 
-// ---- clicks ----------------------------------------------------------------
+// ---- bringing windows forward ----------------------------------------------
 
 static void activate(HWND w) {
     if (IsIconic(w)) ShowWindowAsync(w, SW_RESTORE);
@@ -533,8 +534,8 @@ static void activate(HWND w) {
 
 // ---- programs run as administrator -----------------------------------------
 
-// Windows does not let a normal program minimize their windows. Rather than running the
-// whole bar (and all it opens) as administrator, a second copy is, which only minimizes.
+// Windows does not let a normal program minimize or close their windows. Rather than running
+// the whole bar (and all it opens) as administrator, a second copy is, which does only that.
 
 // Whether a process runs with administrator rights. Being denied a look means it does.
 static bool elevated(DWORD pid) {
@@ -550,43 +551,62 @@ static bool elevated(DWORD pid) {
     return high;
 }
 
-static void minimize_elevated(HWND w) {
+// `action` is SC_MINIMIZE or SC_CLOSE.
+static void ask_elevated(HWND w, WPARAM action) {
     HWND helper = FindWindowExW(HWND_MESSAGE, NULL, L"BloodyMinimizer", NULL);
     if (helper) {
-        PostMessageW(helper, WM_PUT_AWAY, (WPARAM)w, 0);
+        PostMessageW(helper, WM_PUT_AWAY, (WPARAM)w, (LPARAM)action);
         return;
     }
     if (helper_refused) return;
     wchar_t exe[MAX_PATH], args[80];
     if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return;
-    swprintf(args, 80, L"--bd-minimizer %lu %llu", GetCurrentProcessId(),
-             (unsigned long long)(uintptr_t)w);
+    swprintf(args, 80, L"--bd-minimizer %lu %llu %llu", GetCurrentProcessId(),
+             (unsigned long long)(uintptr_t)w, (unsigned long long)action);
     SHELLEXECUTEINFOW run = { .cbSize = sizeof run, .lpVerb = L"runas", .lpFile = exe,
                               .lpParameters = args, .nShow = SW_HIDE };
     if (!ShellExecuteExW(&run)) helper_refused = true;  // asked once per session
 }
 
-static void minimize(HWND w) {
+static bool out_of_reach(HWND w) {
     DWORD pid = 0;
     GetWindowThreadProcessId(w, &pid);
+    return elevated(pid) && !elevated(GetCurrentProcessId());
+}
+
+static void minimize(HWND w) {
     last_active = NULL;
-    if (elevated(pid) && !elevated(GetCurrentProcessId())) minimize_elevated(w);
+    if (out_of_reach(w)) ask_elevated(w, SC_MINIMIZE);
     else ShowWindowAsync(w, SW_MINIMIZE);
+}
+
+static void close_window(HWND w) {
+    if (out_of_reach(w)) ask_elevated(w, SC_CLOSE);
+    else PostMessageW(w, WM_SYSCOMMAND, SC_CLOSE, 0);
+    closing = w;
+    SetTimer(bar, CLOSE_TIMER, 600, NULL);
+}
+
+static void put_away(HWND w, WPARAM action) {
+    if (!IsWindow(w)) return;
+    if (action == SC_MINIMIZE) ShowWindowAsync(w, SW_MINIMIZE);
+    if (action == SC_CLOSE) PostMessageW(w, WM_SYSCOMMAND, SC_CLOSE, 0);
 }
 
 static LRESULT CALLBACK minimizer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_PUT_AWAY) {
-        if (IsWindow((HWND)wp)) ShowWindowAsync((HWND)wp, SW_MINIMIZE);
+        put_away((HWND)wp, (WPARAM)lp);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-// The whole life of the helper: minimize what the bar asks, and leave when the bar does.
+// The whole life of the helper: do what the bar asks, and leave when the bar does.
 static void minimizer_main(const wchar_t *args) {
     wchar_t *next = NULL;
     DWORD pid = wcstoul(args, &next, 10);
-    HWND first = (HWND)(uintptr_t)wcstoull(next, NULL, 10);
+    HWND first = (HWND)(uintptr_t)wcstoull(next, &next, 10);
+    WPARAM action = (WPARAM)wcstoull(next, NULL, 10);
     HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, pid);
     FreeConsole();
     WNDCLASSEXW wc = { .cbSize = sizeof wc, .lpfnWndProc = minimizer_proc,
@@ -596,40 +616,277 @@ static void minimizer_main(const wchar_t *args) {
                                   wc.hInstance, NULL);
     if (!parent || !window) return;
     ChangeWindowMessageFilterEx(window, WM_PUT_AWAY, MSGFLT_ALLOW, NULL);  // the bar is not elevated
-    PostMessageW(window, WM_PUT_AWAY, (WPARAM)first, 0);
+    PostMessageW(window, WM_PUT_AWAY, (WPARAM)first, (LPARAM)action);
     while (MsgWaitForMultipleObjects(1, &parent, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) {
         MSG msg;
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
     }
 }
 
+// ---- window previews -------------------------------------------------------
+
+// Cards above a button: title, close button and a live picture of each window. Windows
+// draws the pictures itself (DWM thumbnails), so no images are kept here.
+
+enum { CARD_W = 224, CARD_TITLE = 32, CARD_THUMB = 126, CARD_PAD = 8 };
+
+static HWND preview;
+static HFONT glyphs;
+static HWND shown_windows[MAX_PER_BUTTON];
+static HTHUMBNAIL thumbs[MAX_PER_BUTTON];
+static bool thumb_empty[MAX_PER_BUTTON];   // nothing to show: the icon stands in
+static int shown_count, card_width, card_hot = -1, away;
+static bool close_hot;
+
+static void drop_thumbs(void) {
+    for (int i = 0; i < shown_count; i++) {
+        if (thumbs[i]) DwmUnregisterThumbnail(thumbs[i]);
+        thumbs[i] = NULL;
+    }
+    shown_count = 0;
+}
+
+static void hide_preview(void) {
+    KillTimer(bar, HOVER_TIMER);
+    KillTimer(bar, WATCH_TIMER);
+    if (!shown_count) return;
+    drop_thumbs();
+    card_hot = -1;
+    ShowWindow(preview, SW_HIDE);
+    SetTimer(bar, TRIM_TIMER, 3000, NULL);
+}
+
+static RECT card_rect(int i) {
+    RECT r = { i * card_width, 0, (i + 1) * card_width,
+               scaled(CARD_TITLE + CARD_THUMB + 2 * CARD_PAD) };
+    return r;
+}
+
+static RECT close_rect(int i) {
+    RECT card = card_rect(i);
+    RECT r = { card.right - scaled(34), scaled(5), card.right - scaled(6), scaled(33) };
+    return r;
+}
+
+static RECT thumb_area(int i) {
+    RECT card = card_rect(i);
+    RECT r = { card.left + scaled(CARD_PAD), scaled(CARD_PAD + CARD_TITLE),
+               card.right - scaled(CARD_PAD), card.bottom - scaled(CARD_PAD) };
+    return r;
+}
+
+// Fits the window's picture in its card, keeping its shape.
+static void place_thumb(int i) {
+    thumb_empty[i] = true;
+    SIZE size = { 0, 0 };
+    if (!thumbs[i] || FAILED(DwmQueryThumbnailSourceSize(thumbs[i], &size))) return;
+    RECT area = thumb_area(i);
+    int w = area.right - area.left, h = area.bottom - area.top;
+    // A minimized window may offer only the strip of its title bar.
+    if (size.cx <= 0 || size.cy < scaled(48)) return;
+    int fit_w = w, fit_h = MulDiv(size.cy, w, size.cx);
+    if (fit_h > h) {
+        fit_h = h;
+        fit_w = MulDiv(size.cx, h, size.cy);
+    }
+    DWM_THUMBNAIL_PROPERTIES p = { .dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE |
+                                              DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
+                                   .opacity = 255, .fVisible = TRUE,
+                                   .fSourceClientAreaOnly = FALSE };
+    p.rcDestination.left = area.left + (w - fit_w) / 2;
+    p.rcDestination.top = area.top + (h - fit_h) / 2;
+    p.rcDestination.right = p.rcDestination.left + fit_w;
+    p.rcDestination.bottom = p.rcDestination.top + fit_h;
+    thumb_empty[i] = FAILED(DwmUpdateThumbnailProperties(thumbs[i], &p));
+}
+
+// Shows the cards for the windows of button `index`.
+static void show_preview(int index) {
+    KillTimer(bar, HOVER_TIMER);
+    if (index < 0 || index >= button_count || !buttons[index].count) {
+        hide_preview();
+        return;
+    }
+    const struct button *b = &buttons[index];
+    drop_thumbs();
+    shown_count = b->count;
+    memcpy(shown_windows, b->windows, (size_t)b->count * sizeof *shown_windows);
+    int screen = GetSystemMetrics(SM_CXSCREEN);
+    card_width = scaled(CARD_W);
+    if (card_width * shown_count > screen) card_width = screen / shown_count;
+    int width = card_width * shown_count;
+    RECT button = button_rect(index), strip;
+    POINT middle = { (button.left + button.right) / 2, 0 };
+    ClientToScreen(bar, &middle);
+    GetWindowRect(bar, &strip);
+    int left = middle.x - width / 2, height = card_rect(0).bottom;
+    if (left + width > screen) left = screen - width;
+    if (left < 0) left = 0;
+    SetWindowPos(preview, HWND_TOPMOST, left, strip.top - height, width, height,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    for (int i = 0; i < shown_count; i++) {
+        if (SUCCEEDED(DwmRegisterThumbnail(preview, shown_windows[i], &thumbs[i]))) place_thumb(i);
+        else thumb_empty[i] = true;
+    }
+    card_hot = -1;
+    away = 0;
+    InvalidateRect(preview, NULL, FALSE);
+    SetTimer(bar, WATCH_TIMER, 150, NULL);
+}
+
+// Which button has the windows on show, or -1.
+static int preview_button(void) {
+    for (int i = 0; i < button_count; i++)
+        for (int k = 0; k < buttons[i].count; k++)
+            for (int j = 0; j < shown_count; j++)
+                if (buttons[i].windows[k] == shown_windows[j]) return i;
+    return -1;
+}
+
+// After the buttons are rebuilt: windows may have opened, closed or been renamed.
+static void refresh_preview(void) {
+    if (!shown_count) return;
+    int i = preview_button();
+    if (i < 0) {
+        hide_preview();
+    } else if (buttons[i].count != shown_count ||
+               memcmp(buttons[i].windows, shown_windows, (size_t)shown_count * sizeof *shown_windows)) {
+        show_preview(i);
+    } else {
+        InvalidateRect(preview, NULL, FALSE);
+    }
+}
+
+// Closes the cards once the pointer has left both them and their button.
+static void watch_pointer(void) {
+    POINT p;
+    RECT cards;
+    GetCursorPos(&p);
+    GetWindowRect(preview, &cards);
+    bool inside = PtInRect(&cards, p);
+    int i = preview_button();
+    if (!inside && i >= 0) {
+        RECT r = button_rect(i);
+        MapWindowPoints(bar, NULL, (POINT *)&r, 2);
+        inside = PtInRect(&r, p);
+    }
+    away = inside ? 0 : away + 1;
+    if (away >= 2 || fullscreen) hide_preview();
+}
+
+static void paint_preview(HWND hwnd) {
+    PAINTSTRUCT ps;
+    RECT client;
+    GetClientRect(hwnd, &client);
+    HDC screen = BeginPaint(hwnd, &ps);
+    HDC dc = CreateCompatibleDC(screen);
+    HBITMAP buffer = CreateCompatibleBitmap(screen, client.right, client.bottom);
+    HGDIOBJ old = SelectObject(dc, buffer);
+    HBRUSH back = CreateSolidBrush(RGB(36, 36, 40));
+    FillRect(dc, &client, back);
+    DeleteObject(back);
+    SetBkMode(dc, TRANSPARENT);
+    for (int i = 0; i < shown_count; i++) {
+        RECT card = card_rect(i);
+        if (i == card_hot)
+            box(dc, card.left + scaled(2), scaled(2), card.right - scaled(2), card.bottom - scaled(2),
+                RGB(58, 58, 64), scaled(8));
+        int at = find_open(shown_windows[i]);
+        SetTextColor(dc, RGB(255, 255, 255));
+        HGDIOBJ old_font = SelectObject(dc, font);
+        RECT title = { card.left + scaled(12), scaled(CARD_PAD), card.right - scaled(38),
+                       scaled(CARD_PAD + CARD_TITLE - 8) };
+        DrawTextW(dc, at >= 0 ? opened[at].title : L"", -1, &title,
+                  DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if (i == card_hot) {
+            RECT x = close_rect(i);
+            if (close_hot) box(dc, x.left, x.top, x.right, x.bottom, RGB(196, 43, 28), scaled(6));
+            SelectObject(dc, glyphs);
+            DrawTextW(dc, L"\xE8BB", 1, &x, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        SelectObject(dc, old_font);
+        if (thumb_empty[i] && at >= 0) {
+            const struct image *image = image_for(&opened[at]);
+            RECT area = thumb_area(i);
+            draw_image(dc, image ? image->bitmap : NULL, image ? image->icon : NULL,
+                       (area.left + area.right - scaled(ICON)) / 2,
+                       (area.top + area.bottom - scaled(ICON)) / 2);
+        }
+    }
+    BitBlt(screen, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old);
+    DeleteObject(buffer);
+    DeleteDC(dc);
+    EndPaint(hwnd, &ps);
+}
+
+static LRESULT CALLBACK preview_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+    int card = card_width > 0 && p.x >= 0 && p.x / card_width < shown_count ? p.x / card_width : -1;
+    switch (msg) {
+    case WM_PAINT: paint_preview(hwnd); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_MOUSEMOVE: {
+        RECT x = card >= 0 ? close_rect(card) : (RECT){ 0 };
+        bool over = card >= 0 && PtInRect(&x, p);
+        if (card != card_hot || over != close_hot) {
+            card_hot = card;
+            close_hot = over;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        if (card >= 0) {
+            HWND target = shown_windows[card];
+            RECT x = close_rect(card);
+            if (PtInRect(&x, p)) {
+                close_window(target);
+            } else {
+                hide_preview();
+                activate(target);
+            }
+        }
+        return 0;
+    case WM_MBUTTONUP:  // as on Windows' taskbar
+        if (card >= 0) close_window(shown_windows[card]);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void create_preview(HINSTANCE instance) {
+    WNDCLASSEXW wc = { .cbSize = sizeof wc, .lpfnWndProc = preview_proc, .hInstance = instance,
+                       .hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW),
+                       .lpszClassName = L"BloodyPreview" };
+    RegisterClassExW(&wc);
+    preview = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                              wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, NULL, NULL, instance, NULL);
+    DWORD rounded = 2;  // DWMWCP_ROUND; ignored before Windows 11
+    DwmSetWindowAttribute(preview, 33, &rounded, sizeof rounded);
+    glyphs = CreateFontW(-scaled(11), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                         L"Segoe MDL2 Assets");
+}
+
+// ---- clicks ----------------------------------------------------------------
+
 static void click(int i) {
     struct button *b = &buttons[i];
     if (b->count == 0) {
+        hide_preview();
         if (b->pin < 0 || b->pin >= pin_count) return;
         SHELLEXECUTEINFOW run = { .cbSize = sizeof run, .fMask = SEE_MASK_IDLIST,
                                   .lpIDList = pins[b->pin].id, .nShow = SW_SHOWNORMAL };
         ShellExecuteExW(&run);
     } else if (b->count == 1) {
         HWND w = b->windows[0];
+        hide_preview();
         if (!IsIconic(w) && in_front(w)) minimize(w);
         else activate(w);
     } else {
-        // Several windows: choose one by its title.
-        static struct row rows[MAX_PER_BUTTON];
-        HWND targets[MAX_PER_BUTTON];
-        UINT ids[MAX_PER_BUTTON];
-        int count = b->count;
-        for (int k = 0; k < count; k++) {
-            targets[k] = b->windows[k];  // the buttons may change while the menu is open
-            GetWindowTextW(targets[k], rows[k].text, 120);
-            ids[k] = (UINT)k + 1;
-        }
-        RECT r = button_rect(i);
-        POINT at = { (r.left + r.right) / 2, 0 };
-        ClientToScreen(bar, &at);
-        UINT id = show_menu(rows, ids, count, at.x);
-        if (id && IsWindow(targets[id - 1])) activate(targets[id - 1]);
+        show_preview(i);  // several windows: choose one by its picture
     }
 }
 
@@ -731,12 +988,17 @@ static LRESULT CALLBACK bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (i != hot) {
             hot = i;
             InvalidateRect(hwnd, NULL, FALSE);
+            // Once cards are open they follow the pointer at once; the first wait a little.
+            KillTimer(hwnd, HOVER_TIMER);
+            if (shown_count && i >= 0) show_preview(i);
+            else if (i >= 0 && buttons[i].count) SetTimer(hwnd, HOVER_TIMER, 400, NULL);
         }
         TRACKMOUSEEVENT leave = { sizeof leave, TME_LEAVE, hwnd, 0 };
         TrackMouseEvent(&leave);
         return 0;
     }
     case WM_MOUSELEAVE:
+        KillTimer(hwnd, HOVER_TIMER);
         hot = -1;
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
@@ -746,6 +1008,7 @@ static LRESULT CALLBACK bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_RBUTTONUP:
+        hide_preview();
         ClientToScreen(hwnd, &p);
         bar_menu(p.x);
         return 0;
@@ -761,6 +1024,18 @@ static LRESULT CALLBACK bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, REFRESH_TIMER);
             refresh_pending = false;
             refresh_wanted = true;
+        } else if (wp == HOVER_TIMER) {
+            show_preview(hot);
+        } else if (wp == WATCH_TIMER) {
+            watch_pointer();
+        } else if (wp == CLOSE_TIMER) {
+            KillTimer(hwnd, CLOSE_TIMER);
+            // Still there: it is probably asking whether to save, so show it.
+            if (closing && IsWindow(closing) && IsWindowVisible(closing)) {
+                hide_preview();
+                activate(closing);
+            }
+            closing = NULL;
         } else if (wp == LATE_TIMER) {
             KillTimer(hwnd, LATE_TIMER);
             refresh_wanted = true;
@@ -835,6 +1110,7 @@ bool bd_bar_create(void) {
         }
     }
     place();
+    create_preview(wc.hInstance);
     const DWORD ranges[4][2] = {
         { EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND },
         { EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE },
@@ -919,5 +1195,6 @@ void bd_bar_window(uint64_t w) {
 void bd_bar_done(void) {
     if (hot >= button_count) hot = -1;
     check_fullscreen();
+    refresh_preview();
     InvalidateRect(bar, NULL, FALSE);
 }
