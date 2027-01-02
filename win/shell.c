@@ -14,10 +14,13 @@
 
 enum { EV_QUIT, EV_OPEN, EV_DROP, EV_BUTTON, EV_LAYOUT };
 enum { IDLE_TIMER = 1, CLOCK_TIMER = 2, BAR_H = 40, BUTTONS = 4, MAX_EVENTS = 16 };
+enum { TILE_W = 320, TILE_H = 192 };  // the only paint buffer, whatever is repainted
+enum mode { IDLE, PRESSED, DRAGGING, BAND };
 
 static const wchar_t *BUTTON_TEXT[BUTTONS] = { L"Explorador", L"Tareas", L"Actualizar", L"Salir" };
 
-struct icon { wchar_t *label; HBITMAP image; int x, y; };
+// ox/oy: position before a drag. was: selected before the selection box started.
+struct icon { wchar_t *label; HBITMAP image; int x, y, ox, oy; bool selected, was; };
 struct event { uint32_t kind; int32_t a, b; };
 
 static HWND window;
@@ -26,11 +29,16 @@ static UINT dpi = 96;
 static struct icon *icons;
 static int icon_count, icon_room;
 static int cell_w = 92, cell_h = 96, icon_px = 48;
-static HBITMAP wallpaper;            // cached only while the desktop is being repainted
+// The scaled wallpaper lives in a file mapped into memory, so it costs no private RAM.
+static HANDLE wall_file = INVALID_HANDLE_VALUE, wall_map;
+static HBITMAP wallpaper;            // a view of that file, while repainting
+static int wall_w, wall_h;
 static bool wallpaper_missing;
-static int selected = -1, dragged = -1;
-static bool dragging;
-static POINT press, drag_offset;
+static HBITMAP tint;                 // one translucent blue pixel
+static enum mode mode;
+static int anchor = -1;
+static POINT press;
+static RECT band;
 static struct event queue[MAX_EVENTS];
 static int queued;
 
@@ -51,20 +59,19 @@ static bool to_wide(const uint8_t *text, size_t len, wchar_t *out, int cap) {
 
 // ---- wallpaper -------------------------------------------------------------
 
-// Decodes the wallpaper, scaled to cover w x h and cropped to the centre.
-static HBITMAP load_wallpaper(int w, int h) {
+// Decodes the wallpaper into w x h pixels, scaled to cover and cropped to the centre.
+static bool decode_wallpaper(void *pixels, int w, int h) {
     wchar_t path[MAX_PATH] = { 0 };
     if (!SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, path, 0) || path[0] == L'\0')
-        return NULL;
+        return false;
 
     IWICImagingFactory *factory = NULL;
     IWICBitmapDecoder *decoder = NULL;
     IWICBitmapFrameDecode *frame = NULL;
     IWICBitmapScaler *scaler = NULL;
     IWICFormatConverter *converter = NULL;
-    HBITMAP bitmap = NULL;
-    void *pixels = NULL;
     UINT sw = 0, sh = 0;
+    bool ok = false;
 
     if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
                                 &IID_IWICImagingFactory, (void **)&factory))) goto done;
@@ -87,16 +94,9 @@ static HBITMAP load_wallpaper(int w, int h) {
             converter, (IWICBitmapSource *)scaler, &GUID_WICPixelFormat32bppBGRA,
             WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) goto done;
 
-    BITMAPINFO info = { .bmiHeader = { sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB, 0, 0, 0, 0, 0 } };
-    bitmap = CreateDIBSection(NULL, &info, DIB_RGB_COLORS, &pixels, NULL, 0);
-    if (bitmap != NULL) {
-        WICRect crop = { (INT)(tw - w) / 2, (INT)(th - h) / 2, w, h };
-        if (FAILED(IWICFormatConverter_CopyPixels(converter, &crop, (UINT)w * 4,
-                                                  (UINT)w * h * 4, pixels))) {
-            DeleteObject(bitmap);
-            bitmap = NULL;
-        }
-    }
+    WICRect crop = { (INT)(tw - w) / 2, (INT)(th - h) / 2, w, h };
+    ok = SUCCEEDED(IWICFormatConverter_CopyPixels(converter, &crop, (UINT)w * 4,
+                                                  (UINT)w * h * 4, pixels));
 
 done:
     if (converter) IWICFormatConverter_Release(converter);
@@ -104,22 +104,80 @@ done:
     if (frame) IWICBitmapFrameDecode_Release(frame);
     if (decoder) IWICBitmapDecoder_Release(decoder);
     if (factory) IWICImagingFactory_Release(factory);
-    return bitmap;
+    return ok;
 }
 
-static void drop_wallpaper(void) {
+// Releases the view; the decoded file stays ready.
+static void unmap_wallpaper(void) {
     if (wallpaper) DeleteObject(wallpaper);
     wallpaper = NULL;
+}
+
+static void forget_wallpaper(void) {
+    unmap_wallpaper();
+    if (wall_map) CloseHandle(wall_map);
+    if (wall_file != INVALID_HANDLE_VALUE) CloseHandle(wall_file);
+    wall_map = NULL;
+    wall_file = INVALID_HANDLE_VALUE;
+    wall_w = wall_h = 0;
     wallpaper_missing = false;
+}
+
+// %LOCALAPPDATA%\BloodyDesktop\wallpaper.bin, removed when the program ends.
+static HANDLE cache_file(void) {
+    PWSTR base = NULL;
+    wchar_t path[MAX_PATH];
+    HANDLE file = INVALID_HANDLE_VALUE;
+    if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &base))) {
+        if (swprintf(path, MAX_PATH, L"%ls\\BloodyDesktop", base) > 0) {
+            CreateDirectoryW(path, NULL);
+            if (swprintf(path, MAX_PATH, L"%ls\\BloodyDesktop\\wallpaper.bin", base) > 0)
+                file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        }
+    }
+    CoTaskMemFree(base);
+    return file;
+}
+
+static HBITMAP view_wallpaper(int w, int h, void **pixels) {
+    BITMAPINFO info = { .bmiHeader = { sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB, 0, 0, 0, 0, 0 } };
+    return CreateDIBSection(NULL, &info, DIB_RGB_COLORS, pixels, wall_map, 0);
+}
+
+// Makes `wallpaper` ready for a w x h desktop, decoding only when it changed.
+static void need_wallpaper(int w, int h) {
+    void *pixels = NULL;
+    if (w != wall_w || h != wall_h) forget_wallpaper();
+    if (wallpaper || wallpaper_missing) return;
+    if (wall_map == NULL) {
+        wall_w = w;
+        wall_h = h;
+        wall_file = cache_file();
+        if (wall_file != INVALID_HANDLE_VALUE)
+            wall_map = CreateFileMappingW(wall_file, NULL, PAGE_READWRITE, 0, (DWORD)w * h * 4, NULL);
+        // With no file (a second copy is running) the bitmap uses ordinary memory.
+        wallpaper = view_wallpaper(w, h, &pixels);
+        if (wallpaper == NULL || !decode_wallpaper(pixels, w, h)) {
+            unmap_wallpaper();
+            wallpaper_missing = true;
+            return;
+        }
+        if (wall_map == NULL) return;
+        unmap_wallpaper();  // drop the pages touched while decoding
+        CoFreeUnusedLibraries();
+    }
+    wallpaper = view_wallpaper(w, h, &pixels);
 }
 
 // ---- painting --------------------------------------------------------------
 
-static void blend(HDC dc, int x, int y, int w, int h, HBITMAP image) {
+// Draws the `size` x `size` pixels of `image` stretched over the given rectangle.
+static void blend(HDC dc, int x, int y, int w, int h, HBITMAP image, int size) {
     HDC source = CreateCompatibleDC(dc);
     HGDIOBJ old = SelectObject(source, image);
     BLENDFUNCTION f = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-    AlphaBlend(dc, x, y, w, h, source, 0, 0, w, h, f);
+    AlphaBlend(dc, x, y, w, h, source, 0, 0, size, size, f);
     SelectObject(source, old);
     DeleteDC(source);
 }
@@ -131,14 +189,15 @@ static RECT icon_rect(int i) {
 
 static void paint_icon(HDC dc, int i) {
     RECT cell = icon_rect(i);
-    if (i == selected) {
+    if (icons[i].selected) {
+        blend(dc, cell.left, cell.top, cell_w, cell_h, tint, 1);
         HBRUSH frame = CreateSolidBrush(RGB(120, 180, 255));
         FrameRect(dc, &cell, frame);
         DeleteObject(frame);
     }
     if (icons[i].image)
         blend(dc, cell.left + (cell_w - icon_px) / 2, cell.top + scaled(6), icon_px, icon_px,
-              icons[i].image);
+              icons[i].image, icon_px);
     RECT text = { cell.left + 2, cell.top + scaled(10) + icon_px, cell.right - 2, cell.bottom };
     UINT flags = DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS | DT_NOPREFIX;
     RECT shadow = text;
@@ -174,51 +233,74 @@ static void paint_bar(HDC dc, const RECT *client) {
     DeleteObject(back);
 }
 
-// Paints only the invalid rectangle, through a temporary buffer of that size.
+// Draws everything that falls inside `area`.
+static void paint_area(HDC dc, HDC wall, const RECT *client, const RECT *area) {
+    RECT hit;
+    int bar_top = client->bottom - scaled(BAR_H);
+    if (area->top < bar_top) {
+        if (wallpaper)
+            BitBlt(dc, area->left, area->top, area->right - area->left, area->bottom - area->top,
+                   wall, area->left, area->top, SRCCOPY);
+        else
+            FillRect(dc, area, GetSysColorBrush(COLOR_DESKTOP));
+        // Dragged icons go on top of the others.
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < icon_count; i++) {
+                bool lifted = mode == DRAGGING && icons[i].selected;
+                RECT r = icon_rect(i);
+                if (lifted == (pass == 1) && IntersectRect(&hit, &r, area)) paint_icon(dc, i);
+            }
+        }
+        if (mode == BAND && IntersectRect(&hit, &band, area)) {
+            blend(dc, hit.left, hit.top, hit.right - hit.left, hit.bottom - hit.top, tint, 1);
+            HBRUSH frame = CreateSolidBrush(RGB(0, 120, 215));
+            FrameRect(dc, &band, frame);
+            DeleteObject(frame);
+        }
+    }
+    if (area->bottom > bar_top) paint_bar(dc, client);
+}
+
+// Repaints the invalid region tile by tile through one small buffer.
 static void paint(HWND hwnd) {
     PAINTSTRUCT ps;
-    HDC screen = BeginPaint(hwnd, &ps);
-    RECT client, dirty = ps.rcPaint, hit;
+    RECT client;
     GetClientRect(hwnd, &client);
-    int w = dirty.right - dirty.left, h = dirty.bottom - dirty.top;
-    if (w > 0 && h > 0) {
-        HDC dc = CreateCompatibleDC(screen);
-        HBITMAP buffer = CreateCompatibleBitmap(screen, w, h);
-        HGDIOBJ old = SelectObject(dc, buffer);
-        SetViewportOrgEx(dc, -dirty.left, -dirty.top, NULL);
-        HGDIOBJ old_font = SelectObject(dc, font);
-        SetBkMode(dc, TRANSPARENT);
+    HDC screen = BeginPaint(hwnd, &ps);
+    RECT dirty = ps.rcPaint;
+    HDC dc = CreateCompatibleDC(screen);
+    HDC wall = CreateCompatibleDC(screen);
+    HBITMAP buffer = CreateCompatibleBitmap(screen, TILE_W, TILE_H);
+    HGDIOBJ old = SelectObject(dc, buffer);
+    HGDIOBJ old_font = SelectObject(dc, font);
+    HGDIOBJ old_wall = NULL;
+    SetBkMode(dc, TRANSPARENT);
 
-        int bar_top = client.bottom - scaled(BAR_H);
-        if (dirty.top < bar_top) {
-            if (!wallpaper && !wallpaper_missing) {
-                wallpaper = load_wallpaper(client.right, client.bottom);
-                wallpaper_missing = wallpaper == NULL;
-            }
-            if (wallpaper) {
-                HDC source = CreateCompatibleDC(screen);
-                HGDIOBJ previous = SelectObject(source, wallpaper);
-                BitBlt(dc, dirty.left, dirty.top, w, h, source, dirty.left, dirty.top, SRCCOPY);
-                SelectObject(source, previous);
-                DeleteDC(source);
-                SetTimer(hwnd, IDLE_TIMER, 3000, NULL);  // free it once things are quiet
-            } else {
-                FillRect(dc, &dirty, GetSysColorBrush(COLOR_DESKTOP));
-            }
-            for (int i = 0; i < icon_count; i++) {
-                RECT r = icon_rect(i);
-                if (i != dragged && IntersectRect(&hit, &r, &dirty)) paint_icon(dc, i);
-            }
-            if (dragged >= 0) paint_icon(dc, dragged);  // on top of the others
+    if (dirty.top < client.bottom - scaled(BAR_H)) {
+        need_wallpaper(client.right, client.bottom);
+        if (wallpaper) {
+            old_wall = SelectObject(wall, wallpaper);
+            SetTimer(hwnd, IDLE_TIMER, 3000, NULL);  // unmap it once things are quiet
         }
-        if (dirty.bottom > bar_top) paint_bar(dc, &client);
-
-        BitBlt(screen, dirty.left, dirty.top, w, h, dc, dirty.left, dirty.top, SRCCOPY);
-        SelectObject(dc, old_font);
-        SelectObject(dc, old);
-        DeleteObject(buffer);
-        DeleteDC(dc);
     }
+    for (int y = dirty.top; y < dirty.bottom; y += TILE_H) {
+        for (int x = dirty.left; x < dirty.right; x += TILE_W) {
+            RECT tile = { x, y, x + TILE_W < dirty.right ? x + TILE_W : dirty.right,
+                          y + TILE_H < dirty.bottom ? y + TILE_H : dirty.bottom };
+            if (!RectVisible(screen, &tile)) continue;
+            SetViewportOrgEx(dc, -tile.left, -tile.top, NULL);
+            paint_area(dc, wall, &client, &tile);
+            SetViewportOrgEx(dc, 0, 0, NULL);
+            BitBlt(screen, tile.left, tile.top, tile.right - tile.left, tile.bottom - tile.top,
+                   dc, 0, 0, SRCCOPY);
+        }
+    }
+    if (old_wall) SelectObject(wall, old_wall);
+    SelectObject(dc, old_font);
+    SelectObject(dc, old);
+    DeleteObject(buffer);
+    DeleteDC(wall);
+    DeleteDC(dc);
     EndPaint(hwnd, &ps);
 }
 
@@ -254,20 +336,55 @@ static int icon_at(POINT p) {
     return -1;
 }
 
-static void select_icon(int i) {
-    repaint_icon(selected);
-    selected = i;
-    repaint_icon(selected);
+static void set_selected(int i, bool on) {
+    if (icons[i].selected == on) return;
+    icons[i].selected = on;
+    repaint_icon(i);
 }
 
-static void end_drag(void) {
-    if (dragged < 0) return;
-    dragged = -1;
-    dragging = false;
-    InvalidateRect(window, NULL, FALSE);
+// Selects only icon `only`, or nothing when it is -1.
+static void select_only(int only) {
+    for (int i = 0; i < icon_count; i++) set_selected(i, i == only);
 }
 
-static void mouse_down(HWND hwnd, POINT p) {
+static void select_all(void) {
+    for (int i = 0; i < icon_count; i++) set_selected(i, true);
+}
+
+// Invalidates what differs between two selection boxes: the area and both outlines.
+static void repaint_band(RECT from, RECT to) {
+    HRGN changed = CreateRectRgnIndirect(&from);
+    HRGN other = CreateRectRgnIndirect(&to);
+    CombineRgn(changed, changed, other, RGN_XOR);
+    const RECT *both[2] = { &from, &to };
+    for (int i = 0; i < 2; i++) {
+        RECT r = *both[i], inner = r;
+        InflateRect(&inner, -1, -1);
+        SetRectRgn(other, r.left, r.top, r.right, r.bottom);
+        HRGN hole = CreateRectRgnIndirect(&inner);
+        CombineRgn(other, other, hole, RGN_DIFF);
+        CombineRgn(changed, changed, other, RGN_OR);
+        DeleteObject(hole);
+    }
+    InvalidateRgn(window, changed, FALSE);
+    DeleteObject(other);
+    DeleteObject(changed);
+}
+
+static void stretch_band(POINT p) {
+    RECT next = { p.x < press.x ? p.x : press.x, p.y < press.y ? p.y : press.y,
+                  (p.x > press.x ? p.x : press.x) + 1, (p.y > press.y ? p.y : press.y) + 1 };
+    repaint_band(band, next);
+    band = next;
+    for (int i = 0; i < icon_count; i++) {
+        RECT r = icon_rect(i), hit;
+        InflateRect(&r, -scaled(10), -scaled(6));  // touch the icon, not just its cell
+        set_selected(i, icons[i].was || IntersectRect(&hit, &r, &band));
+    }
+}
+
+static void mouse_down(HWND hwnd, POINT p, bool ctrl) {
+    SetFocus(hwnd);
     RECT client;
     GetClientRect(hwnd, &client);
     for (int i = 0; i < BUTTONS; i++) {
@@ -278,38 +395,88 @@ static void mouse_down(HWND hwnd, POINT p) {
         }
     }
     int i = icon_at(p);
-    select_icon(i);
+    press = p;
     if (i >= 0) {
-        dragged = i;
-        press = p;
-        drag_offset = (POINT){ p.x - icons[i].x, p.y - icons[i].y };
-        SetCapture(hwnd);
+        if (ctrl) {
+            set_selected(i, !icons[i].selected);
+            if (!icons[i].selected) return;
+        } else if (!icons[i].selected) {
+            select_only(i);
+        }
+        anchor = i;
+        for (int j = 0; j < icon_count; j++) {
+            icons[j].ox = icons[j].x;
+            icons[j].oy = icons[j].y;
+        }
+        mode = PRESSED;
+    } else {
+        if (!ctrl) select_only(-1);
+        for (int j = 0; j < icon_count; j++) icons[j].was = icons[j].selected;
+        band = (RECT){ p.x, p.y, p.x, p.y };
+        mode = BAND;
     }
+    SetCapture(hwnd);
 }
 
 static void mouse_move(POINT p) {
-    if (dragged < 0) return;
-    if (!dragging && abs(p.x - press.x) < GetSystemMetrics(SM_CXDRAG) &&
-        abs(p.y - press.y) < GetSystemMetrics(SM_CYDRAG))
+    if (mode == BAND) {
+        stretch_band(p);
         return;
-    dragging = true;
-    repaint_icon(dragged);
-    icons[dragged].x = p.x - drag_offset.x;
-    icons[dragged].y = p.y - drag_offset.y;
-    repaint_icon(dragged);
+    }
+    if (mode == PRESSED) {
+        if (abs(p.x - press.x) < GetSystemMetrics(SM_CXDRAG) &&
+            abs(p.y - press.y) < GetSystemMetrics(SM_CYDRAG))
+            return;
+        mode = DRAGGING;
+    }
+    if (mode != DRAGGING) return;
+    for (int i = 0; i < icon_count; i++) {
+        if (!icons[i].selected) continue;
+        repaint_icon(i);
+        icons[i].x = icons[i].ox + p.x - press.x;
+        icons[i].y = icons[i].oy + p.y - press.y;
+        repaint_icon(i);
+    }
 }
 
-static void mouse_up(void) {
-    if (dragged < 0) return;
-    if (dragging) {
-        int x = icons[dragged].x, y = icons[dragged].y;
+static void mouse_up(bool ctrl) {
+    enum mode was = mode;
+    mode = IDLE;
+    if (was == DRAGGING) {
+        int x = icons[anchor].x, y = icons[anchor].y;
         x = x < 0 ? 0 : x > 0x7fff ? 0x7fff : x;
         y = y < 0 ? 0 : y > 0x7fff ? 0x7fff : y;
-        push(EV_DROP, dragged, (int32_t)((uint32_t)y << 16 | (uint32_t)x));
+        push(EV_DROP, anchor, (int32_t)((uint32_t)y << 16 | (uint32_t)x));
+    } else if (was == PRESSED && !ctrl) {
+        select_only(anchor);  // a plain click on one of several
+    } else if (was == BAND) {
+        InvalidateRect(window, &band, FALSE);
     }
-    dragging = false;
-    dragged = -1;
-    ReleaseCapture();
+    if (was != IDLE) ReleaseCapture();
+}
+
+// Something else took the mouse: put dragged icons back.
+static void cancel_mouse(void) {
+    if (mode == IDLE) return;
+    if (mode == DRAGGING) {
+        for (int i = 0; i < icon_count; i++) {
+            icons[i].x = icons[i].ox;
+            icons[i].y = icons[i].oy;
+        }
+    }
+    mode = IDLE;
+    InvalidateRect(window, NULL, FALSE);
+}
+
+static void key_down(WPARAM key) {
+    if (GetKeyState(VK_CONTROL) < 0) {
+        if (key == 'A' || key == 'E') select_all();  // English and Spanish
+    } else if (key == VK_ESCAPE) {
+        select_only(-1);
+    } else if (key == VK_RETURN) {
+        for (int i = 0; i < icon_count; i++)
+            if (icons[i].selected) push(EV_OPEN, i, 0);  // at most MAX_EVENTS at once
+    }
 }
 
 static LRESULT CALLBACK desktop_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -323,23 +490,25 @@ static LRESULT CALLBACK desktop_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         break;
     }
     case WM_CLOSE: return 0;  // only "Salir" closes the desktop
-    case WM_LBUTTONDOWN: mouse_down(hwnd, p); return 0;
+    case WM_LBUTTONDOWN: mouse_down(hwnd, p, wp & MK_CONTROL); return 0;
     case WM_MOUSEMOVE: mouse_move(p); return 0;
-    case WM_LBUTTONUP: mouse_up(); return 0;
-    case WM_CAPTURECHANGED: end_drag(); return 0;
+    case WM_LBUTTONUP: mouse_up(wp & MK_CONTROL); return 0;
+    case WM_CAPTURECHANGED: cancel_mouse(); return 0;
     case WM_LBUTTONDBLCLK: {
         int i = icon_at(p);
-        if (i >= 0) push(EV_OPEN, i, 0);
-        else mouse_down(hwnd, p);
+        if (i >= 0) {
+            select_only(i);
+            push(EV_OPEN, i, 0);
+        } else {
+            mouse_down(hwnd, p, wp & MK_CONTROL);
+        }
         return 0;
     }
-    case WM_KEYDOWN:
-        if (wp == VK_RETURN && selected >= 0) push(EV_OPEN, selected, 0);
-        return 0;
+    case WM_KEYDOWN: key_down(wp); return 0;
     case WM_TIMER:
-        if (wp == IDLE_TIMER && dragged < 0) {
+        if (wp == IDLE_TIMER && mode == IDLE && wall_map) {
             KillTimer(hwnd, IDLE_TIMER);
-            drop_wallpaper();
+            unmap_wallpaper();
         } else if (wp == CLOCK_TIMER) {
             RECT r;
             GetClientRect(hwnd, &r);
@@ -351,7 +520,7 @@ static LRESULT CALLBACK desktop_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_DISPLAYCHANGE:
     case WM_SETTINGCHANGE:
         if (msg == WM_DISPLAYCHANGE || wp == SPI_SETWORKAREA || wp == SPI_SETDESKWALLPAPER) {
-            drop_wallpaper();
+            if (wp == SPI_SETDESKWALLPAPER || msg == WM_DISPLAYCHANGE) forget_wallpaper();
             fit_work_area(hwnd);
             InvalidateRect(hwnd, NULL, FALSE);
             if (wp != SPI_SETDESKWALLPAPER) push(EV_LAYOUT, 0, 0);
@@ -369,6 +538,10 @@ bool bd_win_create(void) {
     font = CreateFontW(-MulDiv(9, (int)dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                        ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    BITMAPINFO one = { .bmiHeader = { sizeof(BITMAPINFOHEADER), 1, 1, 1, 32, BI_RGB, 0, 0, 0, 0, 0 } };
+    void *pixel = NULL;
+    tint = CreateDIBSection(NULL, &one, DIB_RGB_COLORS, &pixel, NULL, 0);
+    if (tint) *(uint32_t *)pixel = 0x50253850;  // premultiplied ARGB
     WNDCLASSEXW wc = { .cbSize = sizeof wc, .style = CS_DBLCLKS, .lpfnWndProc = desktop_proc,
                        .hInstance = GetModuleHandleW(NULL),
                        .hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW),
@@ -414,8 +587,11 @@ void bd_win_clear(uint32_t w, uint32_t h, uint32_t icon) {
         if (icons[i].image) DeleteObject(icons[i].image);
     }
     icon_count = 0;
-    selected = dragged = -1;
-    dragging = false;
+    anchor = -1;
+    if (mode != IDLE) {
+        mode = IDLE;
+        ReleaseCapture();
+    }
     cell_w = (int)w;
     cell_h = (int)h;
     icon_px = (int)icon;
@@ -449,7 +625,7 @@ void bd_win_add(const uint8_t *label, size_t label_len, const uint8_t *path, siz
     }
     wchar_t *copy = _wcsdup(name);
     if (copy == NULL) return;
-    icons[icon_count++] = (struct icon){ copy, load_icon(file), x, y };
+    icons[icon_count++] = (struct icon){ .label = copy, .image = load_icon(file), .x = x, .y = y };
 }
 
 void bd_win_place(uint32_t index, int32_t x, int32_t y) {
@@ -458,6 +634,10 @@ void bd_win_place(uint32_t index, int32_t x, int32_t y) {
     icons[index].x = x;
     icons[index].y = y;
     repaint_icon((int)index);
+}
+
+bool bd_win_selected(uint32_t index) {
+    return index < (uint32_t)icon_count && icons[index].selected;
 }
 
 // ---- shell helpers ---------------------------------------------------------

@@ -88,24 +88,78 @@ pub fn arrange(items: [Item], saved: Map<str, Cell>, cols: u32, rows: u32) -> Ve
     cells
 }
 
-/// Moves icon `i` to `target`; an icon already there takes the old place of `i`.
-pub fn move_to(mut cells: Vec<Cell>, i: u64, target: Cell) {
-    let from = cells[i]
-    for j in 0..cells.len() {
-        if j != i && cells[j] == target { cells[j] = from }
-    }
-    cells[i] = target
+/// The icon area in pixels and the size of one cell.
+@derive(Copy)
+pub struct Grid {
+    pub width: u32
+    pub height: u32
+    pub cell_w: u32
+    pub cell_h: u32
 }
+
+pub fn Grid.cols(g: Grid) -> u32 { std.num.max(g.width / g.cell_w, 1) }
+
+pub fn Grid.rows(g: Grid) -> u32 { std.num.max(g.height / g.cell_h, 1) }
+
+/// Left edge of a column. The first and last columns touch the sides of the area.
+pub fn Grid.x(g: Grid, col: u32) -> u32 { spread(col, g.cols(), g.width, g.cell_w) }
+
+/// Top edge of a row.
+pub fn Grid.y(g: Grid, row: u32) -> u32 { spread(row, g.rows(), g.height, g.cell_h) }
 
 /// The cell nearest to an icon dropped with its corner at (`x`, `y`).
-pub fn cell_at(x: i32, y: i32, cell_w: u32, cell_h: u32, cols: u32, rows: u32) -> Cell {
-    Cell { col: nearest(x, cell_w, cols), row: nearest(y, cell_h, rows) }
+pub fn Grid.cell_at(g: Grid, x: i32, y: i32) -> Cell {
+    Cell { col: nearest(x, g.cols(), g.width, g.cell_w), row: nearest(y, g.rows(), g.height, g.cell_h) }
 }
 
-fn nearest(at: i32, size: u32, count: u32) -> u32 {
-    if at <= 0 || size == 0 || count == 0 { return 0 }
-    let n = (at.to_u64() + size.to_u64() / 2) / size.to_u64()
-    std.num.min(n, count.to_u64() - 1).to_u32()
+// Shares the leftover space between the cells.
+fn spread(at: u32, count: u32, extent: u32, size: u32) -> u32 {
+    if count < 2 || extent <= size { return 0 }
+    at * (extent - size) / (count - 1)
+}
+
+fn nearest(at: i32, count: u32, extent: u32, size: u32) -> u32 {
+    if at <= 0 || count < 2 || extent <= size { return 0 }
+    let span = (extent - size).to_u64()
+    let n = (at.to_u64() * (count - 1).to_u64() + span / 2) / span
+    std.num.min(n, (count - 1).to_u64()).to_u32()
+}
+
+/// Moves the icons marked in `moving` together, so that icon `anchor` lands on `target` or as
+/// close as the group fits on screen. Icons in the way take the places the group leaves.
+pub fn move_group(mut cells: Vec<Cell>, moving: [bool], anchor: u64, target: Cell, cols: u32, rows: u32) {
+    let dcol = target.col.to_i64() - cells[anchor].col.to_i64()
+    let drow = target.row.to_i64() - cells[anchor].row.to_i64()
+    for i in 0..cells.len() {
+        if !moving[i] { continue }
+        let col = cells[i].col.to_i64()
+        let row = cells[i].row.to_i64()
+        dcol = std.num.max(std.num.min(dcol, cols.to_i64() - 1 - col), 0 - col)
+        drow = std.num.max(std.num.min(drow, rows.to_i64() - 1 - row), 0 - row)
+    }
+    let old: Vec<Cell> = []
+    let new: Vec<Cell> = []
+    for i in 0..cells.len() {
+        if !moving[i] { continue }
+        old.push(cells[i])
+        new.push(Cell {
+            col: (cells[i].col.to_i64() + dcol).to_u64().to_u32(),
+            row: (cells[i].row.to_i64() + drow).to_u64().to_u32(),
+        })
+    }
+    let freed: Vec<Cell> = []
+    for cell in old { if !taken(new.view_of(), cell) { freed.push(cell) } }
+    let next_free: u64 = 0
+    let next_new: u64 = 0
+    for i in 0..cells.len() {
+        if moving[i] {
+            cells[i] = new[next_new]
+            next_new += 1
+        } else if taken(new.view_of(), cells[i]) && next_free < freed.len() {
+            cells[i] = freed[next_free]
+            next_free += 1
+        }
+    }
 }
 
 /// Saved positions are lines of `column row<TAB>path`. Bad lines are ignored.

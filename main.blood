@@ -20,10 +20,7 @@ const BTN_QUIT: i32 = 3
 struct Desktop {
     items: Vec<Item> = []
     cells: Vec<Cell> = []
-    cell_w: u32 = 92
-    cell_h: u32 = 96
-    cols: u32 = 1
-    rows: u32 = 1
+    grid: Grid = Grid { width: 92, height: 96, cell_w: 92, cell_h: 96 }
 }
 
 /// Reads the user's and the public Desktop folders.
@@ -55,31 +52,30 @@ fn reload(mut d: Desktop, positions: str) needs { Win32, std.sys.Fs } {
     let h: u32 = 0
     let dpi: u32 = 96
     Win32.area(mut w, mut h, mut dpi)
-    d.cell_w = CELL_W * dpi / 96
-    d.cell_h = CELL_H * dpi / 96
-    d.cols = std.num.max(w / d.cell_w, 1)
-    d.rows = std.num.max(h / d.cell_h, 1)
+    d.grid = Grid { width: w, height: h, cell_w: CELL_W * dpi / 96, cell_h: CELL_H * dpi / 96 }
     d.items = load_items()
     let text = std.sys.Fs.read_text(positions) ?? ""
-    d.cells = arrange(d.items.view_of(), parse_positions(text), d.cols, d.rows)
-    Win32.clear(d.cell_w, d.cell_h, ICON * dpi / 96)
+    d.cells = arrange(d.items.view_of(), parse_positions(text), d.grid.cols(), d.grid.rows())
+    Win32.clear(d.grid.cell_w, d.grid.cell_h, ICON * dpi / 96)
     for i in 0..d.items.len() {
         let label = std.bytes.of_str(d.items[i].label)
         let path = std.bytes.of_str(d.items[i].path)
-        let x = (d.cells[i].col * d.cell_w).to_i32()
-        let y = (d.cells[i].row * d.cell_h).to_i32()
+        let x = d.grid.x(d.cells[i].col).to_i32()
+        let y = d.grid.y(d.cells[i].row).to_i32()
         Win32.add(label, path, x, y)
     }
 }
 
-/// Snaps a dropped icon to the grid, moves what was there and saves the layout.
-fn drop_icon(mut d: Desktop, i: u64, x: i32, y: i32, positions: str) needs { Win32, std.sys.Fs, std.sys.Stdio } {
-    if i >= d.items.len() { return }
-    let target = cell_at(x, y, d.cell_w, d.cell_h, d.cols, d.rows)
-    move_to(mut d.cells, i, target)
+/// Snaps the dragged icons to the grid and saves the layout. `anchor` is the one under the mouse.
+fn drop_icons(mut d: Desktop, anchor: u64, x: i32, y: i32, positions: str) needs { Win32, std.sys.Fs, std.sys.Stdio } {
+    if anchor >= d.items.len() { return }
+    let moving: Vec<bool> = []
+    for i in 0..d.items.len() { moving.push(Win32.selected(i.to_u32())) }
+    let target = d.grid.cell_at(x, y)
+    move_group(mut d.cells, moving.view_of(), anchor, target, d.grid.cols(), d.grid.rows())
     for j in 0..d.cells.len() {
-        let px = (d.cells[j].col * d.cell_w).to_i32()
-        let py = (d.cells[j].row * d.cell_h).to_i32()
+        let px = d.grid.x(d.cells[j].col).to_i32()
+        let py = d.grid.y(d.cells[j].row).to_i32()
         Win32.place(j.to_u32(), px, py)
     }
     let text = format_positions(d.items.view_of(), d.cells.view_of())
@@ -123,7 +119,7 @@ pub fn main() -> u8 {
                 // `a` is the icon; `b` packs the drop point as two 16-bit halves.
                 let x = (b & 0xffff)
                 let y = (b >> 16) & 0xffff
-                drop_icon(mut d, a.to_u64(), x, y, positions)
+                drop_icons(mut d, a.to_u64(), x, y, positions)
             } else if event == EV_LAYOUT {
                 reload(mut d, positions)
             } else if event == EV_BUTTON {

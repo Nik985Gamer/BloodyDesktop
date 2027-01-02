@@ -8,13 +8,16 @@ Dibuja con GDI (sin GPU ni librería `ui`) para gastar poca memoria. La lógica 
 
 - Muestra el fondo de pantalla del monitor principal, detrás de las demás ventanas.
 - Muestra los archivos de tu Escritorio y del Público con sus iconos.
-- Doble clic (o `Enter`) abre. Arrastrar un icono lo cambia de sitio; si la casilla está ocupada, se intercambian.
+- Doble clic (o `Enter`) abre.
+- Selección como en Windows: recuadro con el ratón, `Ctrl`+clic, `Ctrl+A` o `Ctrl+E` para todo y `Esc` para quitarla.
+- Arrastrar mueve todo lo seleccionado; los iconos que estorban pasan a las casillas que quedan libres.
+- La cuadrícula ocupa todo el ancho y alto disponibles.
 - Guarda las posiciones en `%APPDATA%\BloodyDesktop\positions.txt`.
 - Barra mínima: Explorador, Tareas, Actualizar, Salir y reloj.
 
 ## Memoria
 
-El fondo de pantalla solo se mantiene en memoria mientras se repinta y se libera a los 3 segundos. Para medir:
+El fondo se decodifica una vez a `%LOCALAPPDATA%\BloodyDesktop\wallpaper.bin` y se lee desde ese archivo mapeado, sin ocupar memoria privada. La pantalla se repinta por trozos con un solo búfer pequeño. Para medir:
 
 ```powershell
 Get-Process BloodyDesktop | Format-Table @{n='WorkingSet MB';e={$_.WorkingSet64/1MB}}, @{n='Privada MB';e={$_.PrivateMemorySize64/1MB}}
@@ -22,7 +25,7 @@ Get-Process BloodyDesktop | Format-Table @{n='WorkingSet MB';e={$_.WorkingSet64/
 
 ## Qué falta
 
-Menú contextual, flecha de acceso directo, selección múltiple, arrastrar archivos hacia o desde otras ventanas, menú Inicio, lista de ventanas, bandeja del sistema, varios monitores y actualización automática al cambiar el Escritorio (usa **Actualizar**).
+Menú contextual, flecha de acceso directo, arrastrar archivos hacia o desde otras ventanas, menú Inicio, lista de ventanas, bandeja del sistema, varios monitores y actualización automática al cambiar el Escritorio (usa **Actualizar**).
 
 ## Compilar (en Windows 10/11 x86-64)
 

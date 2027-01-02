@@ -12,6 +12,7 @@ pub extern service Win32 {
     fn clear(cell_w: u32, cell_h: u32, icon: u32) = "bd_win_clear"
     fn add(label: [u8], path: [u8], x: i32, y: i32) = "bd_win_add"
     fn place(index: u32, x: i32, y: i32) = "bd_win_place"
+    fn selected(index: u32) -> bool = "bd_win_selected"
     /// Writes a Desktop folder path (0: the user's, 1: the public one) and returns its length.
     fn desktop_dir(which: u32, mut out: [u8]) -> u32 = "bd_win_desktop_dir"
     /// Opens a file, folder, shortcut or program as Explorer would.
