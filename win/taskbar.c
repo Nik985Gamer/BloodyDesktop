@@ -27,7 +27,7 @@
 enum { BAR_QUIT, BAR_REFRESH };
 enum { BAR_H = 45, BUTTON_W = 48, ICON = 24, CLOCK_W = 96 };
 enum { MAX_PINS = 64, MAX_OPEN = 256, MAX_BUTTONS = 128, MAX_PER_BUTTON = 48, MAX_ICONS = 96 };
-enum { CLOCK_TIMER = 1, REFRESH_TIMER = 2, TRIM_TIMER = 3, LATE_TIMER = 4, WM_APPBAR = WM_APP + 10,
+enum { CLOCK_TIMER = 1, REFRESH_TIMER = 2, TRIM_TIMER = 3, LATE_TIMER = 4, MINIMIZE_TIMER = 5, WM_APPBAR = WM_APP + 10,
        WM_QUIT_DESKTOP = WM_APP + 3, MENU_TASKS = 1000, MENU_QUIT = 1001 };
 
 static const PROPERTYKEY AUMID_KEY = {
@@ -51,6 +51,7 @@ static int button_count;
 static struct image images[MAX_ICONS];
 static int image_count;
 static int hot = -1;
+static HWND last_active, minimizing;       // the last app in front; a window being put away
 static bool refresh_wanted = true, refresh_pending, appbar, fullscreen;
 static RECT old_work_area;
 static int shown_minute = -1;
@@ -340,6 +341,15 @@ static const struct image *image_for(const struct open *o) {
     return &images[image_count++];
 }
 
+// ---- which window is in front ----------------------------------------------
+
+// An app's dialogs and helper windows count as the app.
+static bool in_front(HWND w) {
+    HWND front = GetForegroundWindow();
+    if (!front || front == bar) front = last_active;  // clicking the bar may leave none
+    return front && GetAncestor(front, GA_ROOTOWNER) == GetAncestor(w, GA_ROOTOWNER);
+}
+
 // ---- painting --------------------------------------------------------------
 
 static RECT button_rect(int i) {
@@ -388,11 +398,11 @@ static void draw_image(HDC dc, HBITMAP bitmap, HICON icon, int x, int y) {
     }
 }
 
-static void paint_button(HDC dc, int i, HWND active) {
+static void paint_button(HDC dc, int i) {
     const struct button *b = &buttons[i];
     RECT r = button_rect(i);
     bool current = false;
-    for (int k = 0; k < b->count; k++) current = current || b->windows[k] == active;
+    for (int k = 0; k < b->count; k++) current = current || in_front(b->windows[k]);
     if (i == hot || current)
         box(dc, r.left + scaled(2), scaled(4), r.right - scaled(2), r.bottom - scaled(4),
             i == hot ? RGB(62, 62, 68) : RGB(50, 50, 56), scaled(8));
@@ -441,8 +451,7 @@ static void paint(HWND hwnd) {
     HBRUSH back = CreateSolidBrush(RGB(28, 28, 32));
     FillRect(dc, &client, back);
     DeleteObject(back);
-    HWND active = GetForegroundWindow();
-    for (int i = 0; i < button_count; i++) paint_button(dc, i, active);
+    for (int i = 0; i < button_count; i++) paint_button(dc, i);
 
     wchar_t time[32] = L"", date[32] = L"";
     GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, NULL, NULL, time, 32);
@@ -512,8 +521,21 @@ static void draw_row(const DRAWITEMSTRUCT *d) {
 // ---- clicks ----------------------------------------------------------------
 
 static void activate(HWND w) {
+    minimizing = NULL;
     if (IsIconic(w)) ShowWindowAsync(w, SW_RESTORE);
-    SetForegroundWindow(GetLastActivePopup(w));
+    HWND target = GetLastActivePopup(w);
+    if (!IsWindowVisible(target)) target = w;
+    // Windows sometimes refuses this, above all around programs run as administrator;
+    // the task switcher's own call gets through in more cases.
+    if (!SetForegroundWindow(target) || GetForegroundWindow() != target)
+        SwitchToThisWindow(target, TRUE);
+}
+
+static void minimize(HWND w) {
+    ShowWindowAsync(w, SW_MINIMIZE);
+    minimizing = w;  // checked in a moment
+    last_active = NULL;
+    SetTimer(bar, MINIMIZE_TIMER, 250, NULL);
 }
 
 static void click(int i) {
@@ -525,10 +547,8 @@ static void click(int i) {
         ShellExecuteExW(&run);
     } else if (b->count == 1) {
         HWND w = b->windows[0];
-        if (!IsIconic(w) && GetForegroundWindow() == GetLastActivePopup(w))
-            ShowWindowAsync(w, SW_MINIMIZE);
-        else
-            activate(w);
+        if (!IsIconic(w) && in_front(w)) minimize(w);
+        else activate(w);
     } else {
         // Several windows: choose one by its title.
         static struct row rows[MAX_PER_BUTTON];
@@ -620,6 +640,7 @@ static void CALLBACK window_event(HWINEVENTHOOK hook, DWORD event, HWND w, LONG 
     if (!w || object != OBJID_WINDOW || child != CHILDID_SELF) return;
     if (event == EVENT_SYSTEM_FOREGROUND) {
         check_fullscreen();
+        if (w != bar && belongs_on_bar(GetAncestor(w, GA_ROOTOWNER))) last_active = w;
         InvalidateRect(bar, NULL, FALSE);
     }
     int at = find_open(w);
@@ -675,6 +696,12 @@ static LRESULT CALLBACK bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, REFRESH_TIMER);
             refresh_pending = false;
             refresh_wanted = true;
+        } else if (wp == MINIMIZE_TIMER) {
+            KillTimer(hwnd, MINIMIZE_TIMER);
+            // A program that ignored the polite request is put away by Windows itself.
+            if (minimizing && IsWindow(minimizing) && !IsIconic(minimizing))
+                ShowWindow(minimizing, SW_FORCEMINIMIZE);
+            minimizing = NULL;
         } else if (wp == LATE_TIMER) {
             KillTimer(hwnd, LATE_TIMER);
             refresh_wanted = true;
