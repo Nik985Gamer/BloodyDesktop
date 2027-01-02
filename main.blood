@@ -1,44 +1,65 @@
 namespace bloodydesktop
 
-// Size of one grid cell and of an icon at 96 DPI.
-const CELL_W: u32 = 92
-const CELL_H: u32 = 96
-const ICON: u32 = 48
-
 // Events and bar buttons, as numbered in `win/shell.c`.
 const EV_QUIT: u32 = 0
 const EV_OPEN: u32 = 1
 const EV_DROP: u32 = 2
 const EV_BUTTON: u32 = 3
 const EV_LAYOUT: u32 = 4
+const EV_MENU: u32 = 5
+const EV_RENAMED: u32 = 6
+const EV_COMMAND: u32 = 7
 const BTN_FILES: i32 = 0
 const BTN_TASKS: i32 = 1
 const BTN_REFRESH: i32 = 2
 const BTN_QUIT: i32 = 3
 
-/// The icons on screen and the grid they sit in.
+/// Where the layout and the view options are kept.
+struct Files {
+    cells: str
+    free: str
+    settings: str
+}
+
+/// The icons on screen and the grid they sit in. `spots` are their corners in pixels.
 struct Desktop {
     items: Vec<Item> = []
     cells: Vec<Cell> = []
+    spots: Vec<Cell> = []
     grid: Grid = Grid { width: 92, height: 96, cell_w: 92, cell_h: 96 }
+    settings: Settings = Settings {}
+}
+
+fn desktop_dir(which: u32) -> str needs { Win32 } {
+    let buf = Vec.filled(4096, 0u8)
+    let n = Win32.desktop_dir(which, mut buf)
+    if n == 0 { return "" }
+    std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
 }
 
 /// Reads the user's and the public Desktop folders.
 fn load_items() -> Vec<Item> needs { Win32, std.sys.Fs } {
     let items: Vec<Item> = []
     for which in 0..2u32 {
-        let buf = Vec.filled(4096, 0u8)
-        let n = Win32.desktop_dir(which, mut buf)
-        if n == 0 { continue }
-        let dir = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+        let dir = desktop_dir(which)
         if dir.is_empty() { continue }
         let entries = std.sys.Fs.list(dir) ?? []
         for e in entries {
             if !shown(e.name, e.hidden) { continue }
+            let path = "$dir\\${e.name}"
+            let size: u64 = 0
+            let modified: i64 = 0
+            let stat = try std.sys.Fs.lstat(path)
+            if stat is .Ok(info) {
+                size = info.len
+                modified = info.modified.ns
+            }
             items.push(Item {
                 label: label_of(e.name),
-                path: "$dir\\${e.name}",
+                path: path.clone(),
                 folder: e.kind == std.sys.FileKind.Dir,
+                size,
+                modified,
             })
         }
     }
@@ -46,52 +67,199 @@ fn load_items() -> Vec<Item> needs { Win32, std.sys.Fs } {
     items
 }
 
+fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+fn save(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let saved = try std.sys.write_text(path, text)
+    if saved is .Err(_) {
+        std.sys.Stdio.eprintln("BloodyDesktop: no se pudo guardar $path")
+    }
+}
+
+/// Icons move freely only when neither grid option is on.
+fn free_mode(s: Settings) -> bool { !s.align && !s.auto_arrange }
+
+fn grid_spot(g: Grid, cell: Cell) -> Cell { Cell { col: g.x(cell.col), row: g.y(cell.row) } }
+
 /// Reads the Desktop again and hands every icon to the window.
-fn reload(mut d: Desktop, positions: str) needs { Win32, std.sys.Fs } {
+fn reload(mut d: Desktop, files: Files) needs { Win32, std.sys.Fs } {
     let w: u32 = 0
     let h: u32 = 0
     let dpi: u32 = 96
     Win32.area(mut w, mut h, mut dpi)
-    d.grid = Grid { width: w, height: h, cell_w: CELL_W * dpi / 96, cell_h: CELL_H * dpi / 96 }
-    d.items = load_items()
-    let text = std.sys.Fs.read_text(positions) ?? ""
-    d.cells = arrange(d.items.view_of(), parse_positions(text), d.grid.cols(), d.grid.rows())
-    Win32.clear(d.grid.cell_w, d.grid.cell_h, ICON * dpi / 96)
+    let icon = d.settings.icon
+    d.grid = Grid { width: w, height: h, cell_w: (icon + 44) * dpi / 96, cell_h: (icon + 48) * dpi / 96 }
+    d.items = if d.settings.show_icons { load_items() } else { [] }
+    let cols = d.grid.cols()
+    let rows = d.grid.rows()
+    d.cells = arrange(d.items.view_of(), parse_positions(read_or_empty(files.cells)), cols, rows)
+    if d.settings.auto_arrange { compact(mut d.cells, cols, rows) }
+    let free = parse_positions(read_or_empty(files.free))
+    d.spots = []
+    for i in 0..d.items.len() {
+        let spot = grid_spot(d.grid, d.cells[i])
+        if free_mode(d.settings) {
+            if free.lookup(d.items[i].path) is .Some(at) {
+                spot = Cell {
+                    col: std.num.min(at.col, w - std.num.min(w, d.grid.cell_w)),
+                    row: std.num.min(at.row, h - std.num.min(h, d.grid.cell_h)),
+                }
+            }
+        }
+        d.spots.push(spot)
+    }
+    Win32.clear(d.grid.cell_w, d.grid.cell_h, icon * dpi / 96)
     for i in 0..d.items.len() {
         let label = std.bytes.of_str(d.items[i].label)
         let path = std.bytes.of_str(d.items[i].path)
-        let x = d.grid.x(d.cells[i].col).to_i32()
-        let y = d.grid.y(d.cells[i].row).to_i32()
-        Win32.add(label, path, x, y)
+        Win32.add(label, path, d.spots[i].col.to_i32(), d.spots[i].row.to_i32())
     }
 }
 
-/// Snaps the dragged icons to the grid and saves the layout. `anchor` is the one under the mouse.
-fn drop_icons(mut d: Desktop, anchor: u64, x: i32, y: i32, positions: str) needs { Win32, std.sys.Fs, std.sys.Stdio } {
+fn clamp_to(at: i64, limit: u32, size: u32) -> u32 {
+    let max = limit.to_i64() - size.to_i64()
+    std.num.max(std.num.min(at, max), 0).to_u64().to_u32()
+}
+
+/// Puts the dragged icons in their new places and saves them. `anchor` is the one under the mouse.
+fn drop_icons(mut d: Desktop, anchor: u64, x: i32, y: i32, files: Files) needs { Win32, std.sys.Fs, std.sys.Stdio } {
     if anchor >= d.items.len() { return }
     let moving: Vec<bool> = []
     for i in 0..d.items.len() { moving.push(Win32.selected(i.to_u32())) }
-    let target = d.grid.cell_at(x, y)
-    move_group(mut d.cells, moving.view_of(), anchor, target, d.grid.cols(), d.grid.rows())
-    for j in 0..d.cells.len() {
-        let px = d.grid.x(d.cells[j].col).to_i32()
-        let py = d.grid.y(d.cells[j].row).to_i32()
-        Win32.place(j.to_u32(), px, py)
+    if free_mode(d.settings) {
+        let dx = x.to_i64() - d.spots[anchor].col.to_i64()
+        let dy = y.to_i64() - d.spots[anchor].row.to_i64()
+        for i in 0..d.spots.len() {
+            if !moving[i] { continue }
+            d.spots[i] = Cell {
+                col: clamp_to(d.spots[i].col.to_i64() + dx, d.grid.width, d.grid.cell_w),
+                row: clamp_to(d.spots[i].row.to_i64() + dy, d.grid.height, d.grid.cell_h),
+            }
+        }
+        save(files.free, format_positions(d.items.view_of(), d.spots.view_of()))
+    } else {
+        let cols = d.grid.cols()
+        let rows = d.grid.rows()
+        move_group(mut d.cells, moving.view_of(), anchor, d.grid.cell_at(x, y), cols, rows)
+        if d.settings.auto_arrange { compact(mut d.cells, cols, rows) }
+        for i in 0..d.cells.len() { d.spots[i] = grid_spot(d.grid, d.cells[i]) }
+        save(files.cells, format_positions(d.items.view_of(), d.cells.view_of()))
     }
-    let text = format_positions(d.items.view_of(), d.cells.view_of())
-    let saved = try std.sys.write_text(positions, text)
-    if saved is .Err(_) {
-        std.sys.Stdio.eprintln("BloodyDesktop: no se pudo guardar $positions")
+    for i in 0..d.spots.len() {
+        Win32.place(i.to_u32(), d.spots[i].col.to_i32(), d.spots[i].row.to_i32())
     }
 }
 
-/// `%APPDATA%\BloodyDesktop\positions.txt`, creating the folder.
-fn positions_file() -> str needs { std.sys.Env, std.sys.Fs } {
-    let base = std.sys.Env.var("APPDATA") ?? "."
-    let dir = "$base\\BloodyDesktop"
-    let made = try std.sys.Fs.make_dir_all(dir)
-    if made is .Err(_) { return "bloodydesktop-positions.txt" }
-    "$dir\\positions.txt"
+/// "Ordenar por": lays every icon out again in the chosen order.
+fn sort_desktop(mut d: Desktop, key: u32, files: Files) needs { Win32, std.sys.Fs, std.sys.Stdio } {
+    let items = load_items()
+    sort_items(mut items, key)
+    let cells: Vec<Cell> = []
+    let spots: Vec<Cell> = []
+    for i in 0..items.len() {
+        let cell = nth_cell(i, d.grid.cols(), d.grid.rows())
+        cells.push(cell)
+        spots.push(grid_spot(d.grid, cell))
+    }
+    save(files.cells, format_positions(items.view_of(), cells.view_of()))
+    save(files.free, format_positions(items.view_of(), spots.view_of()))
+    reload(mut d, files)
+}
+
+fn change_view(mut d: Desktop, settings: Settings, files: Files) needs { Win32, std.sys.Fs, std.sys.Stdio } {
+    // Carry the current places over between free and grid layouts.
+    if d.items.len() > 0 && free_mode(d.settings) != free_mode(settings) {
+        if free_mode(settings) {
+            save(files.free, format_positions(d.items.view_of(), d.spots.view_of()))
+        } else {
+            let cells: Vec<Cell> = []
+            for spot in d.spots { cells.push(d.grid.cell_at(spot.col.to_i32(), spot.row.to_i32())) }
+            save(files.cells, format_positions(d.items.view_of(), cells.view_of()))
+        }
+    }
+    d.settings = settings
+    save(files.settings, format_settings(settings))
+    reload(mut d, files)
+}
+
+/// A name in `dir` that no file has yet: `base.ext`, then `base (2).ext`, and so on.
+fn unused_path(dir: str, base: str, ext: str) -> str needs { std.sys.Fs } {
+    let path = "$dir\\$base$ext"
+    let n: u64 = 2
+    while std.sys.Fs.exists(path) ?? false {
+        path = "$dir\\$base ($n)$ext"
+        n += 1
+    }
+    path
+}
+
+fn find_item(items: [Item], path: str) -> u64 {
+    for i in 0..items.len {
+        if items[i].path == path { return i }
+    }
+    items.len
+}
+
+/// Creates a folder or file where the menu was opened and starts renaming it.
+fn create_new(mut d: Desktop, id: u32, at: Cell, files: Files) needs { Win32, std.sys.Fs, std.sys.Stdio } {
+    let dir = desktop_dir(0)
+    if dir.is_empty() { return }
+    let path = ""
+    if id == NEW_FOLDER {
+        path = unused_path(dir, "Nueva carpeta", "")
+        let made = try std.sys.Fs.create_dir(path)
+        if made is .Err(_) { return }
+    } else if id == NEW_TEXT {
+        path = unused_path(dir, "Nuevo documento de texto", ".txt")
+        save(path, "")
+    } else if id == NEW_ZIP {
+        path = unused_path(dir, "Nueva carpeta comprimida", ".zip")
+        // An empty archive is just the end-of-central-directory record.
+        let bytes: Vec<u8> = [0x50u8, 0x4Bu8, 0x05u8, 0x06u8]
+        for _ in 0..18 { bytes.push(0u8) }
+        let made = try std.sys.Fs.write_atomic(path, bytes.view_of())
+        if made is .Err(_) { return }
+    } else {
+        path = unused_path(dir, "Nuevo acceso directo", ".lnk")
+        save(path, "")
+    }
+    let saved = parse_positions(read_or_empty(files.cells))
+    saved.insert(path.clone(), d.grid.cell_at(at.col.to_i32(), at.row.to_i32()))
+    let text = ""
+    saved.for_each({ p, c => text.push("${c.col} ${c.row}\t$p\n") })
+    save(files.cells, text)
+    reload(mut d, files)
+    if id == NEW_SHORTCUT {
+        let bytes = std.bytes.of_str(path)
+        Win32.new_shortcut(bytes)
+    } else {
+        let i = find_item(d.items.view_of(), path)
+        if i < d.items.len() { Win32.rename_begin(i.to_u32()) }
+    }
+}
+
+fn finish_rename(mut d: Desktop, i: u64, files: Files) needs { Win32, std.sys.Fs, std.sys.Stdio } {
+    if i >= d.items.len() { return }
+    let buf = Vec.filled(2048, 0u8)
+    let n = Win32.rename_text(mut buf)
+    let label = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+    if renamed_path(d.items[i].path, label) is .Some(to) {
+        let old_bytes = std.bytes.of_str(d.items[i].path)
+        let new_bytes = std.bytes.of_str(to)
+        if !Win32.move_file(old_bytes, new_bytes) {
+            std.sys.Stdio.eprintln("BloodyDesktop: no se pudo cambiar el nombre")
+            return
+        }
+        // Keep the icon where it was.
+        d.items[i].path = to.clone()
+        if free_mode(d.settings) {
+            save(files.free, format_positions(d.items.view_of(), d.spots.view_of()))
+        }
+        save(files.cells, format_positions(d.items.view_of(), d.cells.view_of()))
+        reload(mut d, files)
+    }
 }
 
 fn open(target: str) needs { Win32, std.sys.Stdio } {
@@ -101,12 +269,59 @@ fn open(target: str) needs { Win32, std.sys.Stdio } {
     }
 }
 
+/// Runs a menu command. `target` is the icon it was chosen on; `at` is where the menu opened.
+fn run_command(mut d: Desktop, id: u32, target: u64, at: Cell, files: Files) needs { Win32, std.sys.Fs, std.sys.Stdio } {
+    let s = d.settings
+    if id == VIEW_LARGE { change_view(mut d, Settings { icon: 96, ..s }, files) }
+    if id == VIEW_MEDIUM { change_view(mut d, Settings { icon: 48, ..s }, files) }
+    if id == VIEW_SMALL { change_view(mut d, Settings { icon: 32, ..s }, files) }
+    if id == AUTO_ARRANGE {
+        change_view(mut d, Settings { auto_arrange: !s.auto_arrange, ..s }, files)
+        // Keep the tidy layout when the option is switched off again.
+        if d.settings.auto_arrange && d.items.len() > 0 {
+            save(files.cells, format_positions(d.items.view_of(), d.cells.view_of()))
+        }
+    }
+    if id == ALIGN_GRID { change_view(mut d, Settings { align: !s.align, ..s }, files) }
+    if id == SHOW_ICONS { change_view(mut d, Settings { show_icons: !s.show_icons, ..s }, files) }
+    if id >= SORT_NAME && id <= SORT_DATE { sort_desktop(mut d, id - SORT_NAME, files) }
+    if id == REFRESH { reload(mut d, files) }
+    if id >= NEW_FOLDER && id <= NEW_ZIP { create_new(mut d, id, at, files) }
+    if id == DISPLAY { open("ms-settings:display") }
+    if id == PERSONALIZE { open("ms-settings:personalization-background") }
+    if id == OPEN {
+        for i in 0..d.items.len() {
+            if Win32.selected(i.to_u32()) { open(d.items[i].path) }
+        }
+    }
+    if id == RENAME && target < d.items.len() { Win32.rename_begin(target.to_u32()) }
+    // The rest is Windows' own work on the selection.
+    if id == PASTE || id == PASTE_LINK || id == TERMINAL || id == MORE_BACKGROUND || id == MORE_ITEM
+        || id == OPEN_WITH || id == RUN_AS_ADMIN || id == OPEN_LOCATION || id == CUT || id == COPY
+        || id == DELETE || id == DELETE_FOREVER || id == COMPRESS || id == COPY_PATH || id == PROPERTIES {
+        Win32.command(id)
+    }
+}
+
+/// `%APPDATA%\BloodyDesktop`, creating the folder.
+fn data_files() -> Files needs { std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var("APPDATA") ?? "."
+    let dir = "$base\\BloodyDesktop"
+    let made = try std.sys.Fs.make_dir_all(dir)
+    if made is .Err(_) { dir = "." }
+    Files {
+        cells: "$dir\\positions.txt",
+        free: "$dir\\free.txt",
+        settings: "$dir\\settings.txt",
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, Win32 } {
         if !Win32.create() { return 2 }
-        let positions = positions_file()
-        let d = Desktop {}
-        reload(mut d, positions)
+        let files = data_files()
+        let d = Desktop { settings: parse_settings(read_or_empty(files.settings)) }
+        reload(mut d, files)
         loop {
             let a: i32 = 0
             let b: i32 = 0
@@ -117,15 +332,24 @@ pub fn main() -> u8 {
                 if i < d.items.len() { open(d.items[i].path) }
             } else if event == EV_DROP {
                 // `a` is the icon; `b` packs the drop point as two 16-bit halves.
-                let x = (b & 0xffff)
-                let y = (b >> 16) & 0xffff
-                drop_icons(mut d, a.to_u64(), x, y, positions)
+                drop_icons(mut d, a.to_u64(), b & 0xffff, (b >> 16) & 0xffff, files)
             } else if event == EV_LAYOUT {
-                reload(mut d, positions)
+                reload(mut d, files)
+            } else if event == EV_MENU {
+                // `a` is the icon under the mouse, or -1 for the empty desktop.
+                let at = Cell { col: (b & 0xffff).to_u64().to_u32(), row: ((b >> 16) & 0xffff).to_u64().to_u32() }
+                let target = if a < 0 { d.items.len() } else { a.to_u64() }
+                let id = if a < 0 { background_menu(d.settings, Win32.can_paste()) } else { item_menu() }
+                run_command(mut d, id, target, at, files)
+            } else if event == EV_COMMAND {
+                let target = if b < 0 { d.items.len() } else { b.to_u64() }
+                run_command(mut d, a.to_u64().to_u32(), target, Cell { col: 0, row: 0 }, files)
+            } else if event == EV_RENAMED {
+                finish_rename(mut d, a.to_u64(), files)
             } else if event == EV_BUTTON {
                 if a == BTN_FILES { open("explorer.exe") }
                 if a == BTN_TASKS { open("taskmgr.exe") }
-                if a == BTN_REFRESH { reload(mut d, positions) }
+                if a == BTN_REFRESH { reload(mut d, files) }
                 if a == BTN_QUIT { break }
             }
         }

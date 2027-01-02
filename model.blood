@@ -6,6 +6,8 @@ pub struct Item {
     pub label: str
     pub path: str
     pub folder: bool
+    pub size: u64 = 0
+    pub modified: i64 = 0
 }
 
 /// A position in the icon grid.
@@ -184,4 +186,109 @@ pub fn format_positions(items: [Item], cells: [Cell]) -> str {
         out.push("${cells[i].col} ${cells[i].row}\t${items[i].path}\n")
     }
     out
+}
+
+/// View options chosen from the context menu.
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    pub icon: u32 = 48
+    pub auto_arrange: bool = false
+    pub align: bool = true
+    pub show_icons: bool = true
+}
+
+pub fn parse_settings(text: str) -> Settings {
+    let s = Settings {}
+    for line in text.lines() {
+        let parts = line.split("=")
+        if parts.len() != 2 { continue }
+        let on = parts[1] == "1"
+        if parts[0] == "icon" {
+            let n = std.num.parse_u64(parts[1]) ?? 48
+            if n == 32 || n == 48 || n == 96 { s.icon = n.to_u32() }
+        }
+        if parts[0] == "auto" { s.auto_arrange = on }
+        if parts[0] == "align" { s.align = on }
+        if parts[0] == "show" { s.show_icons = on }
+    }
+    s
+}
+
+pub fn format_settings(s: Settings) -> str {
+    let auto: u32 = if s.auto_arrange { 1 } else { 0 }
+    let align: u32 = if s.align { 1 } else { 0 }
+    let show: u32 = if s.show_icons { 1 } else { 0 }
+    "icon=${s.icon}\nauto=$auto\nalign=$align\nshow=$show\n"
+}
+
+/// The extension of a file name in lower case, or empty.
+fn extension(path: str) -> str {
+    let parts = path.split(".")
+    if parts.len() < 2 { return "" }
+    std.text.ascii_lower_str(parts[parts.len() - 1])
+}
+
+fn by_size(a: Item, b: Item) -> Ordering {
+    if a.folder != b.folder || a.size == b.size { return order(a, b) }
+    a.size.cmp(b.size)
+}
+
+fn by_type(a: Item, b: Item) -> Ordering {
+    let x = extension(a.path)
+    let y = extension(b.path)
+    if a.folder != b.folder || x == y { return order(a, b) }
+    x.cmp(y)
+}
+
+// Newest first.
+fn by_date(a: Item, b: Item) -> Ordering {
+    if a.folder != b.folder || a.modified == b.modified { return order(a, b) }
+    b.modified.cmp(a.modified)
+}
+
+/// Sorts like "Ordenar por": 0 name, 1 size, 2 type, 3 modification date. Folders stay first.
+pub fn sort_items(mut items: Vec<Item>, key: u32) {
+    if key == 1 {
+        items.sort_by(by_size)
+    } else if key == 2 {
+        items.sort_by(by_type)
+    } else if key == 3 {
+        items.sort_by(by_date)
+    } else {
+        items.sort_by(order)
+    }
+}
+
+/// The `n`th cell going down each column and then right.
+pub fn nth_cell(n: u64, cols: u32, rows: u32) -> Cell {
+    let col = std.num.min(n / rows.to_u64(), cols.to_u64() - 1)
+    Cell { col: col.to_u32(), row: (n % rows.to_u64()).to_u32() }
+}
+
+/// Removes the gaps between icons while keeping their order, for "Organizar automáticamente".
+pub fn compact(mut cells: Vec<Cell>, cols: u32, rows: u32) {
+    let keys: Vec<u64> = []
+    for c in cells { keys.push(c.col.to_u64() * rows.to_u64() + c.row.to_u64()) }
+    for i in 0..cells.len() {
+        let rank: u64 = 0
+        for j in 0..keys.len() {
+            if keys[j] < keys[i] || (keys[j] == keys[i] && j < i) { rank += 1 }
+        }
+        cells[i] = nth_cell(rank, cols, rows)
+    }
+}
+
+/// The new path for an item renamed to `label`, or `.None` if Windows would refuse the name.
+pub fn renamed_path(path: str, label: str) -> Option<str> {
+    if label.is_empty() || label == "." || label == ".." { return .None }
+    for bad in ["\\", "/", ":", "*", "?", "\"", "<", ">", "|"] {
+        if label.contains(bad) { return .None }
+    }
+    let parts = path.split("\\")
+    let name = parts[parts.len() - 1].clone()
+    let dir = path[0..path.len() - name.len()]
+    let shown_name = label_of(name)
+    // Shortcuts hide their extension, so it is put back.
+    let suffix = name[shown_name.len()..name.len()]
+    .Some("$dir$label$suffix")
 }

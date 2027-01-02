@@ -85,3 +85,37 @@ test "positions survive saving and loading" {
     let saved = parse_positions(format_positions(items.view_of(), cells.view_of()))
     assert arrange(items.view_of(), saved, 3, 2)[0] == Cell { col: 2, row: 0 }
 }
+
+test "view settings survive saving and loading" {
+    let s = Settings { icon: 96, auto_arrange: true, align: false, show_icons: false }
+    assert parse_settings(format_settings(s)) == s
+    assert parse_settings("icon=7\nbasura") == Settings {}
+}
+
+test "sort by size, type and date keeps folders first" {
+    let items: Vec<Item> = [
+        Item { label: "b.txt", path: "C:\\b.txt", folder: false, size: 1, modified: 5 },
+        Item { label: "a.zip", path: "C:\\a.zip", folder: false, size: 9, modified: 1 },
+        Item { label: "z", path: "C:\\z", folder: true },
+    ]
+    sort_items(mut items, 1)
+    assert items[0].label == "z" && items[1].label == "b.txt"
+    sort_items(mut items, 2)
+    assert items[1].label == "b.txt" && items[2].label == "a.zip"
+    sort_items(mut items, 3)
+    assert items[1].label == "b.txt"
+}
+
+test "auto arrange closes the gaps in order" {
+    let cells: Vec<Cell> = [Cell { col: 3, row: 1 }, Cell { col: 0, row: 2 }]
+    compact(mut cells, 5, 3)
+    assert cells[0] == Cell { col: 0, row: 1 }
+    assert cells[1] == Cell { col: 0, row: 0 }
+}
+
+test "renaming keeps the folder and the hidden shortcut extension" {
+    assert (renamed_path("C:\\d\\Juego.lnk", "Otro") ?? "") == "C:\\d\\Otro.lnk"
+    assert (renamed_path("C:\\d\\año.txt", "niño.txt") ?? "") == "C:\\d\\niño.txt"
+    assert renamed_path("C:\\d\\a.txt", "a/b").is_none()
+    assert renamed_path("C:\\d\\a.txt", "").is_none()
+}

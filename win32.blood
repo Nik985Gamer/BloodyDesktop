@@ -17,4 +17,20 @@ pub extern service Win32 {
     fn desktop_dir(which: u32, mut out: [u8]) -> u32 = "bd_win_desktop_dir"
     /// Opens a file, folder, shortcut or program as Explorer would.
     fn open(target: [u8]) -> bool = "bd_win_open"
+
+    // Context menu, drawn by BloodyDesktop. Items go into the innermost open submenu.
+    fn menu_begin() = "bd_win_menu_begin"
+    fn menu_item(id: u32, label: [u8], hint: [u8], glyph: u32, flags: u32) = "bd_win_menu_item"
+    fn menu_separator() = "bd_win_menu_separator"
+    fn menu_open(label: [u8], glyph: u32) = "bd_win_menu_open"
+    fn menu_close() = "bd_win_menu_close"
+    fn menu_show() -> u32 = "bd_win_menu_show"
+    fn can_paste() -> bool = "bd_win_can_paste"
+    /// Runs a command Windows knows how to do on the selected icons.
+    fn command(id: u32) = "bd_win_command"
+    fn new_shortcut(path: [u8]) = "bd_win_new_shortcut"
+    /// Shows an edit box over an icon; `EV_RENAMED` follows when it changes.
+    fn rename_begin(index: u32) = "bd_win_rename_begin"
+    fn rename_text(mut out: [u8]) -> u32 = "bd_win_rename_text"
+    fn move_file(from: [u8], to: [u8]) -> bool = "bd_win_move_file"
 }

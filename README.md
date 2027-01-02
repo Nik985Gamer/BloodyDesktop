@@ -12,6 +12,11 @@ Dibuja con GDI (sin GPU ni librería `ui`) para gastar poca memoria. La lógica 
 - Selección como en Windows: recuadro con el ratón, `Ctrl`+clic, `Ctrl+A` o `Ctrl+E` para todo y `Esc` para quitarla.
 - Arrastrar mueve todo lo seleccionado; los iconos que estorban pasan a las casillas que quedan libres.
 - La cuadrícula ocupa todo el ancho y alto disponibles.
+- Menú contextual (clic derecho, `Mayús+F10`) como el de Windows 11: Ver, Ordenar por, Actualizar, Pegar, Nuevo, ajustes, Terminal y, sobre un icono, Cortar, Copiar, Cambiar nombre, Eliminar, Abrir con, administrador, ubicación, ZIP, ruta y Propiedades.
+- **Mostrar más opciones** abre el menú clásico de Windows, con lo que añadan otros programas.
+- Atajos: `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+Mayús+C`, `Supr`, `Mayús+Supr`, `F2`, `F5`, `Alt+Enter`.
+- Se actualiza solo cuando cambia el Escritorio.
+- Del menú de Windows 11 faltan **Compartir**, **Anclar a Inicio** y **Deshacer**.
 - Guarda las posiciones en `%APPDATA%\BloodyDesktop\positions.txt`.
 - Barra mínima: Explorador, Tareas, Actualizar, Salir y reloj.
 
@@ -25,7 +30,7 @@ Get-Process BloodyDesktop | Format-Table @{n='WorkingSet MB';e={$_.WorkingSet64/
 
 ## Qué falta
 
-Menú contextual, flecha de acceso directo, arrastrar archivos hacia o desde otras ventanas, menú Inicio, lista de ventanas, bandeja del sistema, varios monitores y actualización automática al cambiar el Escritorio (usa **Actualizar**).
+Flecha de acceso directo, arrastrar archivos hacia o desde otras ventanas, menú Inicio, lista de ventanas, bandeja del sistema, varios monitores.
 
 ## Compilar (en Windows 10/11 x86-64)
 
@@ -68,4 +73,6 @@ Después cierra sesión. Si la pantalla se queda vacía, ejecuta `explorer.exe` 
 |---|---|
 | `main.blood` | Carga de iconos, eventos y guardado de posiciones |
 | `model.blood` | Lógica sin Windows (ordenar, colocar, intercambiar), probada en `model_tests.blood` |
+| `menu.blood` | Opciones del menú contextual |
 | `win32.blood`, `win/shell.c` | Ventana Win32: pintado, iconos, ratón y fondo |
+| `win/menu.inc` | Dibujo del menú y operaciones de archivos |

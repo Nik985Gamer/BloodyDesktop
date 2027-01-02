@@ -1,0 +1,115 @@
+/// The desktop context menu, modelled on Windows 11. `win/menu.inc` only draws it.
+namespace bloodydesktop
+
+// Command ids. Those handled by Windows are also known to `win/menu.inc`.
+const VIEW_LARGE: u32 = 1
+const VIEW_MEDIUM: u32 = 2
+const VIEW_SMALL: u32 = 3
+const AUTO_ARRANGE: u32 = 4
+const ALIGN_GRID: u32 = 5
+const SHOW_ICONS: u32 = 6
+const SORT_NAME: u32 = 10
+const SORT_SIZE: u32 = 11
+const SORT_TYPE: u32 = 12
+const SORT_DATE: u32 = 13
+const REFRESH: u32 = 20
+const PASTE: u32 = 21
+const PASTE_LINK: u32 = 22
+const NEW_FOLDER: u32 = 30
+const NEW_SHORTCUT: u32 = 31
+const NEW_TEXT: u32 = 32
+const NEW_ZIP: u32 = 33
+const DISPLAY: u32 = 40
+const PERSONALIZE: u32 = 41
+const TERMINAL: u32 = 42
+const MORE_BACKGROUND: u32 = 43
+const OPEN: u32 = 50
+const OPEN_WITH: u32 = 51
+const RUN_AS_ADMIN: u32 = 52
+const OPEN_LOCATION: u32 = 53
+const CUT: u32 = 54
+const COPY: u32 = 55
+const RENAME: u32 = 56
+const DELETE: u32 = 57
+const COMPRESS: u32 = 58
+const COPY_PATH: u32 = 59
+const PROPERTIES: u32 = 60
+const MORE_ITEM: u32 = 61
+const DELETE_FOREVER: u32 = 62
+
+// Item flags.
+const CHECKED: u32 = 1
+const DISABLED: u32 = 2
+
+fn item(id: u32, label: str, hint: str, glyph: u32, flags: u32) needs { Win32 } {
+    let l = std.bytes.of_str(label)
+    let h = std.bytes.of_str(hint)
+    Win32.menu_item(id, l, h, glyph, flags)
+}
+
+fn submenu(label: str, glyph: u32) needs { Win32 } {
+    let l = std.bytes.of_str(label)
+    Win32.menu_open(l, glyph)
+}
+
+fn checked(on: bool) -> u32 { if on { CHECKED } else { 0 } }
+
+/// Shows the menu for the empty desktop and returns the chosen command, or 0.
+fn background_menu(s: Settings, can_paste: bool) -> u32 needs { Win32 } {
+    let paste: u32 = if can_paste { 0 } else { DISABLED }
+    Win32.menu_begin()
+    submenu("Ver", 0xE8A9)
+    item(VIEW_LARGE, "Iconos grandes", "", 0, checked(s.icon == 96))
+    item(VIEW_MEDIUM, "Iconos medianos", "", 0, checked(s.icon == 48))
+    item(VIEW_SMALL, "Iconos pequeños", "", 0, checked(s.icon == 32))
+    Win32.menu_separator()
+    item(AUTO_ARRANGE, "Organizar iconos automáticamente", "", 0, checked(s.auto_arrange))
+    item(ALIGN_GRID, "Alinear iconos a la cuadrícula", "", 0, checked(s.align))
+    Win32.menu_separator()
+    item(SHOW_ICONS, "Mostrar iconos del escritorio", "", 0, checked(s.show_icons))
+    Win32.menu_close()
+    submenu("Ordenar por", 0xE8CB)
+    item(SORT_NAME, "Nombre", "", 0, 0)
+    item(SORT_SIZE, "Tamaño", "", 0, 0)
+    item(SORT_TYPE, "Tipo de elemento", "", 0, 0)
+    item(SORT_DATE, "Fecha de modificación", "", 0, 0)
+    Win32.menu_close()
+    item(REFRESH, "Actualizar", "F5", 0xE72C, 0)
+    Win32.menu_separator()
+    item(PASTE, "Pegar", "Ctrl+V", 0xE77F, paste)
+    item(PASTE_LINK, "Pegar acceso directo", "", 0xE71B, paste)
+    Win32.menu_separator()
+    submenu("Nuevo", 0xE710)
+    item(NEW_FOLDER, "Carpeta", "", 0xE8B7, 0)
+    item(NEW_SHORTCUT, "Acceso directo", "", 0xE71B, 0)
+    item(NEW_TEXT, "Documento de texto", "", 0xE8A5, 0)
+    item(NEW_ZIP, "Carpeta comprimida en ZIP", "", 0xF012, 0)
+    Win32.menu_close()
+    Win32.menu_separator()
+    item(DISPLAY, "Configuración de pantalla", "", 0xE7F4, 0)
+    item(PERSONALIZE, "Personalizar", "", 0xE771, 0)
+    item(TERMINAL, "Abrir en Terminal", "", 0xE756, 0)
+    Win32.menu_separator()
+    item(MORE_BACKGROUND, "Mostrar más opciones", "", 0xE712, 0)
+    Win32.menu_show()
+}
+
+/// Shows the menu for the selected icons and returns the chosen command, or 0.
+fn item_menu() -> u32 needs { Win32 } {
+    Win32.menu_begin()
+    item(CUT, "Cortar", "Ctrl+X", 0xE8C6, 0)
+    item(COPY, "Copiar", "Ctrl+C", 0xE8C8, 0)
+    item(RENAME, "Cambiar nombre", "F2", 0xE8AC, 0)
+    item(DELETE, "Eliminar", "Supr", 0xE74D, 0)
+    Win32.menu_separator()
+    item(OPEN, "Abrir", "Entrar", 0xE8E5, 0)
+    item(OPEN_WITH, "Abrir con...", "", 0xE7AC, 0)
+    item(RUN_AS_ADMIN, "Ejecutar como administrador", "", 0xEA18, 0)
+    item(OPEN_LOCATION, "Abrir ubicación del archivo", "", 0xE8B7, 0)
+    item(COMPRESS, "Comprimir en archivo ZIP", "", 0xF012, 0)
+    item(COPY_PATH, "Copiar como ruta de acceso", "Ctrl+Mayús+C", 0xE71B, 0)
+    item(PROPERTIES, "Propiedades", "Alt+Entrar", 0xE946, 0)
+    Win32.menu_separator()
+    item(MORE_ITEM, "Mostrar más opciones", "Mayús+F10", 0xE712, 0)
+    Win32.menu_show()
+}

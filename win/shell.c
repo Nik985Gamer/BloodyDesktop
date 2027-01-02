@@ -9,10 +9,17 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <knownfolders.h>
 #include <wincodec.h>
 
-enum { EV_QUIT, EV_OPEN, EV_DROP, EV_BUTTON, EV_LAYOUT };
+enum { EV_QUIT, EV_OPEN, EV_DROP, EV_BUTTON, EV_LAYOUT, EV_MENU, EV_RENAMED, EV_COMMAND };
+// Command ids, as numbered in menu.blood.
+enum { CMD_REFRESH = 20, CMD_PASTE = 21, CMD_PASTE_LINK = 22, CMD_TERMINAL = 42,
+       CMD_MORE_BACKGROUND = 43, CMD_OPEN_WITH = 51, CMD_RUN_AS_ADMIN = 52, CMD_OPEN_LOCATION = 53,
+       CMD_CUT = 54, CMD_COPY = 55, CMD_RENAME = 56, CMD_DELETE = 57, CMD_COMPRESS = 58,
+       CMD_COPY_PATH = 59, CMD_PROPERTIES = 60, CMD_MORE_ITEM = 61, CMD_DELETE_FOREVER = 62 };
+enum { WM_FILES_CHANGED = WM_APP + 1, WM_RENAME_DONE = WM_APP + 2, RELOAD_TIMER = 3 };
 enum { IDLE_TIMER = 1, CLOCK_TIMER = 2, BAR_H = 40, BUTTONS = 4, MAX_EVENTS = 16 };
 enum { TILE_W = 320, TILE_H = 192 };  // the only paint buffer, whatever is repainted
 enum mode { IDLE, PRESSED, DRAGGING, BAND };
@@ -20,7 +27,7 @@ enum mode { IDLE, PRESSED, DRAGGING, BAND };
 static const wchar_t *BUTTON_TEXT[BUTTONS] = { L"Explorador", L"Tareas", L"Actualizar", L"Salir" };
 
 // ox/oy: position before a drag. was: selected before the selection box started.
-struct icon { wchar_t *label; HBITMAP image; int x, y, ox, oy; bool selected, was; };
+struct icon { wchar_t *label, *path; HBITMAP image; int x, y, ox, oy; bool selected, was; };
 struct event { uint32_t kind; int32_t a, b; };
 
 static HWND window;
@@ -56,6 +63,9 @@ static bool to_wide(const uint8_t *text, size_t len, wchar_t *out, int cap) {
     out[n] = L'\0';
     return true;
 }
+
+static void repaint_icon(int i);
+static void select_only(int only);
 
 // ---- wallpaper -------------------------------------------------------------
 
@@ -310,6 +320,63 @@ static void repaint_icon(int i) {
     InvalidateRect(window, &r, FALSE);
 }
 
+#include "menu.inc"
+
+// ---- renaming --------------------------------------------------------------
+
+static HWND rename_box;
+static WNDPROC edit_proc;
+static int renaming = -1;
+static wchar_t new_name[512];
+
+static void finish_rename(bool keep) {
+    if (rename_box == NULL) return;
+    HWND box = rename_box;
+    rename_box = NULL;  // destroying it sends WM_KILLFOCUS back here
+    if (keep) {
+        GetWindowTextW(box, new_name, 512);
+        if (renaming < icon_count && wcscmp(new_name, icons[renaming].label) != 0)
+            push(EV_RENAMED, renaming, 0);
+    }
+    DestroyWindow(box);
+    SetFocus(window);
+}
+
+static LRESULT CALLBACK rename_proc(HWND box, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN && (wp == VK_RETURN || wp == VK_ESCAPE)) {
+        PostMessageW(window, WM_RENAME_DONE, wp == VK_RETURN, (LPARAM)box);
+        return 0;
+    }
+    if (msg == WM_CHAR && (wp == VK_RETURN || wp == VK_ESCAPE)) return 0;
+    if (msg == WM_KILLFOCUS) PostMessageW(window, WM_RENAME_DONE, TRUE, (LPARAM)box);
+    return CallWindowProcW(edit_proc, box, msg, wp, lp);
+}
+
+void bd_win_rename_begin(uint32_t index) {
+    if (index >= (uint32_t)icon_count) return;
+    finish_rename(false);
+    select_only((int)index);
+    renaming = (int)index;
+    struct icon *icon = &icons[index];
+    rename_box = CreateWindowExW(0, L"EDIT", icon->label,
+                                 WS_CHILD | WS_VISIBLE | WS_BORDER | ES_CENTER | ES_AUTOHSCROLL,
+                                 icon->x, icon->y + scaled(10) + icon_px, cell_w, scaled(22), window,
+                                 NULL, GetModuleHandleW(NULL), NULL);
+    if (rename_box == NULL) return;
+    SendMessageW(rename_box, WM_SETFONT, (WPARAM)font, TRUE);
+    edit_proc = (WNDPROC)SetWindowLongPtrW(rename_box, GWLP_WNDPROC, (LONG_PTR)rename_proc);
+    // Select the name but not the extension, as Explorer does.
+    const wchar_t *dot = wcsrchr(icon->label, L'.');
+    SendMessageW(rename_box, EM_SETSEL, 0, dot && dot != icon->label ? (LPARAM)(dot - icon->label) : -1);
+    SetForegroundWindow(window);
+    SetFocus(rename_box);
+}
+
+uint32_t bd_win_rename_text(uint8_t *out, size_t cap) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, new_name, -1, (char *)out, (int)cap, NULL, NULL);
+    return n > 0 ? (uint32_t)(n - 1) : 0;
+}
+
 // ---- window ----------------------------------------------------------------
 
 // While Explorer's desktop exists we stay just above it; alone we go to the bottom.
@@ -468,14 +535,77 @@ static void cancel_mouse(void) {
     InvalidateRect(window, NULL, FALSE);
 }
 
+static uint32_t pack(POINT p) {
+    int x = p.x < 0 ? 0 : p.x > 0x7fff ? 0x7fff : p.x;
+    int y = p.y < 0 ? 0 : p.y > 0x7fff ? 0x7fff : p.y;
+    return (uint32_t)y << 16 | (uint32_t)x;
+}
+
+// Asks Blood for the context menu of icon `i` (-1: the desktop) at client point `p`.
+static void open_menu(int i, POINT p) {
+    menu_point = p;
+    ClientToScreen(window, &menu_point);
+    push(EV_MENU, i, (int32_t)pack(p));
+}
+
+static void right_down(HWND hwnd, POINT p) {
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
+    int i = icon_at(p);
+    if (i < 0) select_only(-1);
+    else if (!icons[i].selected) select_only(i);
+}
+
+static void keyboard_menu(void) {
+    int i = first_selected();
+    POINT p = { scaled(40), scaled(40) };
+    if (i >= 0) p = (POINT){ icons[i].x + cell_w / 2, icons[i].y + cell_h / 2 };
+    open_menu(i, p);
+}
+
+static void command(int id) { push(EV_COMMAND, id, first_selected()); }
+
 static void key_down(WPARAM key) {
+    bool shift = GetKeyState(VK_SHIFT) < 0;
     if (GetKeyState(VK_CONTROL) < 0) {
         if (key == 'A' || key == 'E') select_all();  // English and Spanish
+        if (key == 'C') command(shift ? CMD_COPY_PATH : CMD_COPY);
+        if (key == 'X') command(CMD_CUT);
+        if (key == 'V') command(CMD_PASTE);
+    } else if (key == VK_DELETE) {
+        command(shift ? CMD_DELETE_FOREVER : CMD_DELETE);
+    } else if (key == VK_F2) {
+        if (first_selected() >= 0) command(CMD_RENAME);
+    } else if (key == VK_F5) {
+        command(CMD_REFRESH);
+    } else if (key == VK_APPS) {
+        keyboard_menu();
     } else if (key == VK_ESCAPE) {
         select_only(-1);
     } else if (key == VK_RETURN) {
         for (int i = 0; i < icon_count; i++)
             if (icons[i].selected) push(EV_OPEN, i, 0);  // at most MAX_EVENTS at once
+    }
+}
+
+static int client_height(HWND hwnd) {
+    RECT r;
+    GetClientRect(hwnd, &r);
+    return r.bottom;
+}
+
+// Tells us when something on either Desktop changes.
+static void watch_desktops(void) {
+    const KNOWNFOLDERID *folders[2] = { &FOLDERID_Desktop, &FOLDERID_PublicDesktop };
+    for (int i = 0; i < 2; i++) {
+        PIDLIST_ABSOLUTE id = NULL;
+        if (FAILED(SHGetKnownFolderIDList(folders[i], 0, NULL, &id))) continue;
+        SHChangeNotifyEntry entry = { id, FALSE };
+        SHChangeNotifyRegister(window, SHCNRF_ShellLevel | SHCNRF_InterruptLevel,
+                               SHCNE_CREATE | SHCNE_DELETE | SHCNE_MKDIR | SHCNE_RMDIR |
+                                   SHCNE_RENAMEITEM | SHCNE_RENAMEFOLDER | SHCNE_UPDATEDIR,
+                               WM_FILES_CHANGED, 1, &entry);
+        CoTaskMemFree(id);
     }
 }
 
@@ -505,8 +635,54 @@ static LRESULT CALLBACK desktop_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         return 0;
     }
     case WM_KEYDOWN: key_down(wp); return 0;
+    case WM_SYSKEYDOWN:
+        if (wp == VK_F10 && GetKeyState(VK_SHIFT) < 0) {
+            keyboard_menu();
+            return 0;
+        }
+        if (wp == VK_RETURN) {  // Alt+Enter
+            command(CMD_PROPERTIES);
+            return 0;
+        }
+        break;
+    case WM_RBUTTONDOWN: right_down(hwnd, p); return 0;
+    case WM_RBUTTONUP:
+        if (mode == IDLE && p.y < client_height(hwnd) - scaled(BAR_H)) open_menu(icon_at(p), p);
+        return 0;
+    case WM_MEASUREITEM:
+        if (ours(((MEASUREITEMSTRUCT *)lp)->itemData)) {
+            measure_entry((MEASUREITEMSTRUCT *)lp);
+            return TRUE;
+        }
+        [[fallthrough]];  // an item of Windows' own menu
+    case WM_DRAWITEM:
+    case WM_INITMENUPOPUP:
+    case WM_MENUCHAR:
+        if (msg == WM_DRAWITEM && ours(((DRAWITEMSTRUCT *)lp)->itemData)) {
+            draw_entry((DRAWITEMSTRUCT *)lp);
+            return TRUE;
+        }
+        if (native_menu3) {
+            LRESULT result = 0;
+            if (SUCCEEDED(IContextMenu3_HandleMenuMsg2(native_menu3, msg, wp, lp, &result))) return result;
+        } else if (native_menu2) {
+            IContextMenu2_HandleMenuMsg(native_menu2, msg, wp, lp);
+            return msg == WM_INITMENUPOPUP ? 0 : TRUE;
+        }
+        break;
+    case WM_RENAME_DONE:
+        if ((HWND)lp == rename_box) finish_rename(wp != 0);
+        return 0;
+    case WM_FILES_CHANGED:
+        SetTimer(hwnd, RELOAD_TIMER, 500, NULL);  // several changes make one reload
+        return 0;
     case WM_TIMER:
-        if (wp == IDLE_TIMER && mode == IDLE && wall_map) {
+        if (wp == RELOAD_TIMER) {
+            if (mode == IDLE && rename_box == NULL) {
+                KillTimer(hwnd, RELOAD_TIMER);
+                push(EV_LAYOUT, 0, 0);
+            }
+        } else if (wp == IDLE_TIMER && mode == IDLE && wall_map) {
             KillTimer(hwnd, IDLE_TIMER);
             unmap_wallpaper();
         } else if (wp == CLOCK_TIMER) {
@@ -533,7 +709,7 @@ static LRESULT CALLBACK desktop_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
 bool bd_win_create(void) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) return false;
+    if (FAILED(OleInitialize(NULL))) return false;  // also needed by the clipboard
     dpi = GetDpiForSystem();
     font = CreateFontW(-MulDiv(9, (int)dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -547,10 +723,12 @@ bool bd_win_create(void) {
                        .hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW),
                        .lpszClassName = L"BloodyDesktop" };
     if (!RegisterClassExW(&wc)) return false;
-    window = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"BloodyDesktop", WS_POPUP,
+    window = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"BloodyDesktop",
+                             WS_POPUP | WS_CLIPCHILDREN,
                              0, 0, 0, 0, NULL, NULL, wc.hInstance, NULL);
     if (window == NULL) return false;
     fit_work_area(window);
+    watch_desktops();
     SetTimer(window, CLOCK_TIMER, 1000, NULL);
     FreeConsole();  // the shell should not leave a terminal window behind
     return true;
@@ -582,8 +760,10 @@ uint32_t bd_win_next(int32_t *a, int32_t *b) {
 // ---- icons -----------------------------------------------------------------
 
 void bd_win_clear(uint32_t w, uint32_t h, uint32_t icon) {
+    finish_rename(false);
     for (int i = 0; i < icon_count; i++) {
         free(icons[i].label);
+        free(icons[i].path);
         if (icons[i].image) DeleteObject(icons[i].image);
     }
     icon_count = 0;
@@ -623,9 +803,13 @@ void bd_win_add(const uint8_t *label, size_t label_len, const uint8_t *path, siz
         icons = grown;
         icon_room = room;
     }
-    wchar_t *copy = _wcsdup(name);
-    if (copy == NULL) return;
-    icons[icon_count++] = (struct icon){ .label = copy, .image = load_icon(file), .x = x, .y = y };
+    wchar_t *copy = _wcsdup(name), *full = _wcsdup(file);
+    if (copy == NULL || full == NULL) {
+        free(copy);
+        free(full);
+        return;
+    }
+    icons[icon_count++] = (struct icon){ .label = copy, .path = full, .image = load_icon(file), .x = x, .y = y };
 }
 
 void bd_win_place(uint32_t index, int32_t x, int32_t y) {
