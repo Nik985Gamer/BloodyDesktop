@@ -27,7 +27,7 @@
 enum { BAR_QUIT, BAR_REFRESH };
 enum { BAR_H = 45, BUTTON_W = 48, ICON = 24, CLOCK_W = 96 };
 enum { MAX_PINS = 64, MAX_OPEN = 256, MAX_BUTTONS = 128, MAX_PER_BUTTON = 48, MAX_ICONS = 96 };
-enum { CLOCK_TIMER = 1, REFRESH_TIMER = 2, TRIM_TIMER = 3, LATE_TIMER = 4, MINIMIZE_TIMER = 5, WM_APPBAR = WM_APP + 10,
+enum { CLOCK_TIMER = 1, REFRESH_TIMER = 2, TRIM_TIMER = 3, LATE_TIMER = 4, WM_PUT_AWAY = WM_APP + 11, WM_APPBAR = WM_APP + 10,
        WM_QUIT_DESKTOP = WM_APP + 3, MENU_TASKS = 1000, MENU_QUIT = 1001 };
 
 static const PROPERTYKEY AUMID_KEY = {
@@ -51,7 +51,8 @@ static int button_count;
 static struct image images[MAX_ICONS];
 static int image_count;
 static int hot = -1;
-static HWND last_active, minimizing;       // the last app in front; a window being put away
+static HWND last_active;                   // the last app in front
+static bool helper_refused;                // the user said no to the permission prompt
 static bool refresh_wanted = true, refresh_pending, appbar, fullscreen;
 static RECT old_work_area;
 static int shown_minute = -1;
@@ -521,7 +522,6 @@ static void draw_row(const DRAWITEMSTRUCT *d) {
 // ---- clicks ----------------------------------------------------------------
 
 static void activate(HWND w) {
-    minimizing = NULL;
     if (IsIconic(w)) ShowWindowAsync(w, SW_RESTORE);
     HWND target = GetLastActivePopup(w);
     if (!IsWindowVisible(target)) target = w;
@@ -531,11 +531,76 @@ static void activate(HWND w) {
         SwitchToThisWindow(target, TRUE);
 }
 
+// ---- programs run as administrator -----------------------------------------
+
+// Windows does not let a normal program minimize their windows. Rather than running the
+// whole bar (and all it opens) as administrator, a second copy is, which only minimizes.
+
+// Whether a process runs with administrator rights. Being denied a look means it does.
+static bool elevated(DWORD pid) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), token = NULL;
+    TOKEN_ELEVATION level = { 0 };
+    DWORD size = 0;
+    bool high = true;
+    if (process && OpenProcessToken(process, TOKEN_QUERY, &token) &&
+        GetTokenInformation(token, TokenElevation, &level, sizeof level, &size))
+        high = level.TokenIsElevated != 0;
+    if (token) CloseHandle(token);
+    if (process) CloseHandle(process);
+    return high;
+}
+
+static void minimize_elevated(HWND w) {
+    HWND helper = FindWindowExW(HWND_MESSAGE, NULL, L"BloodyMinimizer", NULL);
+    if (helper) {
+        PostMessageW(helper, WM_PUT_AWAY, (WPARAM)w, 0);
+        return;
+    }
+    if (helper_refused) return;
+    wchar_t exe[MAX_PATH], args[80];
+    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return;
+    swprintf(args, 80, L"--bd-minimizer %lu %llu", GetCurrentProcessId(),
+             (unsigned long long)(uintptr_t)w);
+    SHELLEXECUTEINFOW run = { .cbSize = sizeof run, .lpVerb = L"runas", .lpFile = exe,
+                              .lpParameters = args, .nShow = SW_HIDE };
+    if (!ShellExecuteExW(&run)) helper_refused = true;  // asked once per session
+}
+
 static void minimize(HWND w) {
-    ShowWindowAsync(w, SW_MINIMIZE);
-    minimizing = w;  // checked in a moment
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
     last_active = NULL;
-    SetTimer(bar, MINIMIZE_TIMER, 250, NULL);
+    if (elevated(pid) && !elevated(GetCurrentProcessId())) minimize_elevated(w);
+    else ShowWindowAsync(w, SW_MINIMIZE);
+}
+
+static LRESULT CALLBACK minimizer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_PUT_AWAY) {
+        if (IsWindow((HWND)wp)) ShowWindowAsync((HWND)wp, SW_MINIMIZE);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// The whole life of the helper: minimize what the bar asks, and leave when the bar does.
+static void minimizer_main(const wchar_t *args) {
+    wchar_t *next = NULL;
+    DWORD pid = wcstoul(args, &next, 10);
+    HWND first = (HWND)(uintptr_t)wcstoull(next, NULL, 10);
+    HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    FreeConsole();
+    WNDCLASSEXW wc = { .cbSize = sizeof wc, .lpfnWndProc = minimizer_proc,
+                       .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"BloodyMinimizer" };
+    RegisterClassExW(&wc);
+    HWND window = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL,
+                                  wc.hInstance, NULL);
+    if (!parent || !window) return;
+    ChangeWindowMessageFilterEx(window, WM_PUT_AWAY, MSGFLT_ALLOW, NULL);  // the bar is not elevated
+    PostMessageW(window, WM_PUT_AWAY, (WPARAM)first, 0);
+    while (MsgWaitForMultipleObjects(1, &parent, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) {
+        MSG msg;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    }
 }
 
 static void click(int i) {
@@ -696,12 +761,6 @@ static LRESULT CALLBACK bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, REFRESH_TIMER);
             refresh_pending = false;
             refresh_wanted = true;
-        } else if (wp == MINIMIZE_TIMER) {
-            KillTimer(hwnd, MINIMIZE_TIMER);
-            // A program that ignored the polite request is put away by Windows itself.
-            if (minimizing && IsWindow(minimizing) && !IsIconic(minimizing))
-                ShowWindow(minimizing, SW_FORCEMINIMIZE);
-            minimizing = NULL;
         } else if (wp == LATE_TIMER) {
             KillTimer(hwnd, LATE_TIMER);
             refresh_wanted = true;
@@ -741,6 +800,12 @@ static LRESULT CALLBACK bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // ---- called from Blood -----------------------------------------------------
 
 bool bd_bar_create(void) {
+    // Started by minimize_elevated, with administrator rights.
+    const wchar_t *helper = wcsstr(GetCommandLineW(), L" --bd-minimizer ");
+    if (helper) {
+        minimizer_main(helper + wcslen(L" --bd-minimizer "));
+        ExitProcess(0);
+    }
     if (FindWindowW(L"BloodyTaskbar", NULL)) return false;  // one bar is enough
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (FAILED(OleInitialize(NULL))) return false;

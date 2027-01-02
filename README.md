@@ -24,7 +24,7 @@ Dibuja con GDI (sin GPU ni librería `ui`) para gastar poca memoria. La lógica 
 - Se actualiza solo cuando cambia el Escritorio.
 - Del menú de Windows 11 faltan **Compartir**, **Anclar a Inicio** y **Deshacer**.
 - Guarda las posiciones en `%APPDATA%\BloodyDesktop\positions.txt`.
-- Barra de tareas en un programa aparte, `BloodyTaskbar.exe`: apps ancladas en Windows, apps abiertas con sus ventanas agrupadas, y reloj. Clic abre, cambia o minimiza; con varias ventanas muestra la lista. Clic derecho: Administrador de tareas y Salir.
+- Barra de tareas en un programa aparte, `BloodyTaskbar.exe`: apps ancladas en Windows, apps abiertas con sus ventanas agrupadas, y reloj. Clic abre, cambia o minimiza; con varias ventanas muestra la lista. La primera vez que minimiza una app abierta como administrador, Windows pide permiso para un pequeño proceso que solo minimiza ventanas. Clic derecho: Administrador de tareas y Salir.
 
 ## Memoria
 
