@@ -7,7 +7,7 @@
 
 enum { MENU_CHECKED = 1, MENU_DISABLED = 2, MENU_BAR = 4, MAX_ENTRIES = 300, MAX_BAR = 6,
        EXT_FIRST = 0x1000, EXT_LAST = 0x6FFF, HANDLER_FIRST = 0x7000, PACKAGED_FIRST = 0x7100,
-       BAR_ID = 0x7F00, HIDDEN = -2, MAX_PATHS = 32000, MENU_W = 330, ROW_H = 32, LINE_H = 9, BAR_ROW_H = 54 };
+       BAR_ID = 0x7F00, CODE_ID = 0x7E00, HIDDEN = -2, MAX_PATHS = 32000, MENU_W = 330, ROW_H = 32, LINE_H = 9, BAR_ROW_H = 54 };
 enum { EXT_NONE, EXT_SELECTION, EXT_BACKGROUND };
 
 // parent: index of the submenu entry this one belongs to, or -1.
@@ -307,7 +307,12 @@ void bd_win_menu_item(uint32_t id, const uint8_t *label, size_t label_len, const
     e->glyph = (wchar_t)glyph;
 }
 
-void bd_win_menu_separator(void) { add_entry(0, 0, open_subs[depth]); }
+void bd_win_menu_separator(void) {
+    // Items that are hidden must not leave two lines together.
+    if (entry_count && entries[entry_count - 1].separator && entries[entry_count - 1].parent == open_subs[depth])
+        return;
+    add_entry(0, 0, open_subs[depth]);
+}
 
 void bd_win_menu_open(const uint8_t *label, size_t len, uint32_t glyph) {
     if (depth >= 3) return;
@@ -530,7 +535,7 @@ static BOOL CALLBACK any_visible(HWND hwnd, LPARAM found) {
 }
 
 // Keeps the helper alive while an extension's command is still working.
-static void linger(DWORD at_least) {
+static void linger(void) {
     DWORD start = GetTickCount();
     for (;;) {
         MSG msg;
@@ -540,7 +545,7 @@ static void linger(DWORD at_least) {
         }
         bool visible = false;
         EnumWindows(any_visible, (LPARAM)&visible);
-        if (!visible && GetTickCount() - start > at_least) return;
+        if (!visible && GetTickCount() - start > 5000) return;
         MsgWaitForMultipleObjects(0, NULL, FALSE, 200, QS_ALLINPUT);
     }
 }
@@ -602,40 +607,29 @@ static void helper_main(const wchar_t *name) {
     }
     if (n) SHCreateShellItemArrayFromIDLists(n, (PCIDLIST_ABSOLUTE_ARRAY)ids, &items);
     if (head && items) add_packaged(items, file, background, group);
+    if (head) add_code(group);
     if (entry_count == group + 1) entry_count = before;  // nothing to show
 
     InterlockedExchange(&ask->shown, 1);
     ShowWindow(owner, SW_SHOW);  // it has no size; Windows needs it to close the menu properly
     UINT id = track(owner);
     ShowWindow(owner, SW_HIDE);
-    bool share = id == CMD_SHARE;
-    ask->result = id < EXT_FIRST && !share ? id : 0;
+    ask->result = id < EXT_FIRST ? id : 0;
     SetEvent(done);  // the desktop carries on
 
-    DWORD wait = 5000;
-    if (share || (id >= EXT_FIRST && id <= EXT_LAST)) {
+    if (id >= EXT_FIRST && id <= EXT_LAST && context) {
         char desktop_a[MAX_PATH] = "";
         WideCharToMultiByte(CP_ACP, 0, desktop, -1, desktop_a, MAX_PATH, NULL, NULL);
         CMINVOKECOMMANDINFOEX call = { .cbSize = sizeof call,
                                        .fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
                                        .hwnd = owner,
-                                       .lpVerb = share ? "Windows.ModernShare"
-                                                       : MAKEINTRESOURCEA(id - EXT_FIRST),
-                                       .lpVerbW = share ? L"Windows.ModernShare"
-                                                        : MAKEINTRESOURCEW(id - EXT_FIRST),
+                                       .lpVerb = MAKEINTRESOURCEA(id - EXT_FIRST),
+                                       .lpVerbW = MAKEINTRESOURCEW(id - EXT_FIRST),
                                        .lpDirectory = desktop_a, .lpDirectoryW = desktop,
                                        .nShow = SW_SHOWNORMAL, .ptInvoke = menu_point };
-        if (share) {
-            ShowWindow(owner, SW_SHOW);
-            SetForegroundWindow(owner);
-            wait = 120000;  // the share panel reads the files from this process
-        }
-        if (!context || FAILED(IContextMenu_InvokeCommand(context, (CMINVOKECOMMANDINFO *)&call))) {
-            if (share)
-                MessageBoxW(owner, L"Windows no permitió abrir el panel de compartir.",
-                            L"BloodyDesktop", MB_OK);
-        }
-        ShowWindow(owner, SW_HIDE);
+        IContextMenu_InvokeCommand(context, (CMINVOKECOMMANDINFO *)&call);
+    } else if (id == CODE_ID) {
+        open_in_code(background ? desktop : ask->paths, background);
     } else if (id >= HANDLER_FIRST && id < PACKAGED_FIRST) {
         open_with((int)(id - HANDLER_FIRST), file);
     } else if (id >= PACKAGED_FIRST && id < PACKAGED_FIRST + (UINT)command_count) {
@@ -643,7 +637,7 @@ static void helper_main(const wchar_t *name) {
     } else {
         return;
     }
-    linger(wait);
+    linger();
     OleFlushClipboard();  // keep what an extension copied after we exit
 }
 
@@ -773,14 +767,17 @@ static IFileOperation *file_operation(DWORD flags) {
     return op;
 }
 
+#include "history.inc"
+
 // To the Recycle Bin, or for good when `forever` (Windows then asks first).
 static void delete_selection(bool forever) {
     IShellItemArray *array = selection(false);
     if (array == NULL) return;
     IFileOperation *op = file_operation(forever ? 0 : FOF_ALLOWUNDO);
     if (op) {
-        if (SUCCEEDED(IFileOperation_DeleteItems(op, (IUnknown *)array)))
-            IFileOperation_PerformOperations(op);
+        begin(DELETED, L"eliminar");
+        if (SUCCEEDED(IFileOperation_DeleteItems(op, (IUnknown *)array))) perform(op);
+        commit();
         IFileOperation_Release(op);
     }
     IShellItemArray_Release(array);
@@ -791,6 +788,47 @@ static UINT clipboard_files(IDataObject *data, STGMEDIUM *medium) {
     FORMATETC format = { CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
     if (FAILED(IDataObject_GetData(data, &format, medium))) return 0;
     return DragQueryFileW((HDROP)medium->hGlobal, 0xFFFFFFFF, NULL, 0);
+}
+
+static bool make_link(const wchar_t *target, const wchar_t *file) {
+    IShellLinkW *link = NULL;
+    IPersistFile *saver = NULL;
+    bool saved = false;
+    if (FAILED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW,
+                                (void **)&link)))
+        return false;
+    IShellLinkW_SetPath(link, target);
+    if (SUCCEEDED(IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&saver))) {
+        saved = SUCCEEDED(IPersistFile_Save(saver, file, TRUE));
+        IPersistFile_Release(saver);
+    }
+    IShellLinkW_Release(link);
+    return saved;
+}
+
+// Shortcuts on the Desktop to everything on the clipboard.
+static void paste_links(void) {
+    IDataObject *data = NULL;
+    if (FAILED(OleGetClipboard(&data))) return;
+    wchar_t desktop[MAX_PATH], source[MAX_PATH], file[MAX_PATH];
+    STGMEDIUM files = { 0 };
+    UINT count = clipboard_files(data, &files);
+    begin(CREATED, L"pegar acceso directo");
+    if (desktop_path(desktop, MAX_PATH)) {
+        for (UINT i = 0; i < count; i++) {
+            if (!DragQueryFileW((HDROP)files.hGlobal, i, source, MAX_PATH)) continue;
+            const wchar_t *name = wcsrchr(source, L'\\');
+            name = name ? name + 1 : source;
+            bool fits = swprintf(file, MAX_PATH, L"%ls\\%ls - Acceso directo.lnk", desktop, name) > 0;
+            // Never over an existing shortcut.
+            for (int n = 2; fits && exists(file) && n < 100; n++)
+                fits = swprintf(file, MAX_PATH, L"%ls\\%ls - Acceso directo (%d).lnk", desktop, name, n) > 0;
+            if (fits && !exists(file) && make_link(source, file)) add_pair(NULL, _wcsdup(file));
+        }
+    }
+    commit();
+    if (files.tymed) ReleaseStgMedium(&files);
+    IDataObject_Release(data);
 }
 
 static void paste(const wchar_t *into) {
@@ -826,7 +864,27 @@ static void paste(const wchar_t *into) {
             HRESULT queued_ok = move
                 ? IFileOperation_MoveItems(op, (IUnknown *)data, folder)
                 : IFileOperation_CopyItems(op, (IUnknown *)data, folder);
-            if (SUCCEEDED(queued_ok)) IFileOperation_PerformOperations(op);
+            // Names already taken are not recorded: undoing must not remove or drag
+            // along what was there before (a merged folder, a replaced file).
+            wchar_t *taken = calloc(count, MAX_PATH * sizeof *taken);
+            for (UINT i = 0; taken && !(flags & FOF_RENAMEONCOLLISION) && i < count; i++) {
+                if (!DragQueryFileW((HDROP)files.hGlobal, i, source, MAX_PATH)) continue;
+                const wchar_t *name = wcsrchr(source, L'\\');
+                wchar_t *slot = taken + (size_t)i * MAX_PATH;
+                if (name && swprintf(slot, MAX_PATH, L"%ls%ls", desktop, name) > 0 && !exists(slot))
+                    slot[0] = L'\0';
+            }
+            begin(move ? MOVED : CREATED, move ? L"mover" : L"copiar");
+            if (SUCCEEDED(queued_ok) && taken) perform(op);
+            for (int i = 0; taken && i < pending.count; i++) {
+                for (UINT j = 0; pending.pairs[i].after && j < count; j++) {
+                    if (_wcsicmp(pending.pairs[i].after, taken + (size_t)j * MAX_PATH) != 0) continue;
+                    free(pending.pairs[i].after);
+                    pending.pairs[i].after = NULL;
+                }
+            }
+            commit();
+            free(taken);
             if (move && OpenClipboard(window)) {
                 EmptyClipboard();
                 CloseClipboard();
@@ -939,6 +997,9 @@ void bd_win_command(uint32_t id) {
     wchar_t desktop[MAX_PATH], args[MAX_PATH + 8];
     switch (id) {
     case CMD_PASTE: paste(NULL); break;
+    case CMD_PASTE_LINK: paste_links(); break;
+    case CMD_UNDO: step(true); break;
+    case CMD_REDO: step(false); break;
     case CMD_PASTE_INTO: if (path) paste(path); break;
     case CMD_TERMINAL:
         if (desktop_path(desktop, MAX_PATH)) {
@@ -972,7 +1033,7 @@ void bd_win_command(uint32_t id) {
     }
     }
     // Show the result at once instead of waiting for Windows' notification.
-    if (id == CMD_PASTE || id == CMD_PASTE_INTO || id == CMD_DELETE || id == CMD_DELETE_FOREVER ||
+    if (id == CMD_PASTE || id == CMD_PASTE_INTO || id == CMD_PASTE_LINK || id == CMD_UNDO || id == CMD_REDO || id == CMD_DELETE || id == CMD_DELETE_FOREVER ||
         id == CMD_EMPTY_BIN)
         push(EV_LAYOUT, 0, 0);
     if (id != CMD_CUT && id != CMD_COPY && id != CMD_COPY_PATH) trim_soon();
@@ -997,8 +1058,11 @@ bool bd_win_move_file(const uint8_t *from, size_t from_len, const uint8_t *to, s
     IShellItem *item = NULL;
     IFileOperation *op = file_operation(FOF_ALLOWUNDO);
     if (op && SUCCEEDED(SHCreateItemFromParsingName(a, NULL, &IID_IShellItem, (void **)&item)) &&
-        SUCCEEDED(IFileOperation_RenameItem(op, item, name + 1, NULL)))
-        IFileOperation_PerformOperations(op);
+        SUCCEEDED(IFileOperation_RenameItem(op, item, name + 1, NULL))) {
+        begin(MOVED, L"cambiar nombre");
+        perform(op);
+        commit();
+    }
     if (item) IShellItem_Release(item);
     if (op) IFileOperation_Release(op);
     trim_soon();

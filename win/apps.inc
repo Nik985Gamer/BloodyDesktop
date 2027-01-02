@@ -7,6 +7,14 @@ static IAssocHandler *handlers[MAX_HANDLERS];
 static IExplorerCommand *commands[MAX_COMMANDS];
 static int handler_count, command_count;
 
+// Drops the "&" that marks a shortcut letter, and the key hint after a tab.
+static void tidy(wchar_t *text) {
+    int used = 0;
+    for (const wchar_t *c = text; *c && *c != L'\t'; c++)
+        if (*c != L'&') text[used++] = *c;
+    text[used] = L'\0';
+}
+
 // Commands nobody asked for, or that the menu already has.
 static bool unwanted(const wchar_t *label) {
     // Whole names only: "Abrir con Code" stays.
@@ -201,8 +209,9 @@ static void add_command(IExplorerCommand *command, IShellItemArray *items, int p
     IExplorerCommand_GetFlags(command, &flags);
     if (SUCCEEDED(IExplorerCommand_GetState(command, items, TRUE, &state)) && (state & ECS_HIDDEN))
         goto drop;
-    if (FAILED(IExplorerCommand_GetTitle(command, items, &title)) || title == NULL || !*title ||
-        unwanted(title) || listed(title) || command_count == MAX_COMMANDS)
+    if (FAILED(IExplorerCommand_GetTitle(command, items, &title)) || title == NULL) goto drop;
+    tidy(title);
+    if (!*title || unwanted(title) || listed(title) || command_count == MAX_COMMANDS)
         goto drop;
     bool group = flags & ECF_HASSUBCOMMANDS;
     struct entry *e = add_entry(group ? 0 : PACKAGED_FIRST + (uint32_t)command_count,
@@ -275,4 +284,39 @@ static void add_packaged(IShellItemArray *items, const wchar_t *file, bool backg
             add_command(command, items, parent, 0);
     }
     fclose(list);
+}
+
+// ---- VS Code ---------------------------------------------------------------
+
+static wchar_t code_exe[MAX_PATH];
+
+// Newer VS Code installs put "Open with Code" in a package of their own, which is not
+// always found above. The program registers itself, so the entry is added directly.
+static void add_code(int parent) {
+    DWORD size = MAX_PATH;
+    for (int i = 0; i < entry_count; i++)
+        if (StrStrIW(entries[i].label, L"with Code") || StrStrIW(entries[i].label, L"con Code"))
+            return;
+    if (FAILED(AssocQueryStringW(ASSOCF_INIT_BYEXENAME, ASSOCSTR_EXECUTABLE, L"Code.exe", NULL,
+                                 code_exe, &size)) ||
+        _wcsicmp(PathFindFileNameW(code_exe), L"Code.exe") != 0 ||
+        GetFileAttributesW(code_exe) == INVALID_FILE_ATTRIBUTES)
+        return;
+    struct entry *e = add_entry(CODE_ID, 0, parent);
+    if (e == NULL) return;
+    wcscpy(e->label, L"Abrir con Code");
+    entry_icon(e, code_exe, 0);
+}
+
+// `paths` is the NUL-separated selection, or just the Desktop folder.
+static void open_in_code(const wchar_t *paths, bool one) {
+    static wchar_t args[32000];
+    size_t used = 0;
+    for (const wchar_t *path = paths; *path; path += wcslen(path) + 1) {
+        int n = swprintf(args + used, 32000 - used, L"\"%ls\" ", path);
+        if (n <= 0) break;
+        used += (size_t)n;
+        if (one) break;
+    }
+    ShellExecuteW(NULL, NULL, code_exe, args, NULL, SW_SHOWNORMAL);
 }

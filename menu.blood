@@ -14,6 +14,9 @@ const SORT_TYPE: u32 = 12
 const SORT_DATE: u32 = 13
 const REFRESH: u32 = 20
 const PASTE: u32 = 21
+const PASTE_LINK: u32 = 22
+const UNDO: u32 = 24
+const REDO: u32 = 25
 const PASTE_INTO: u32 = 23
 const NEW_FOLDER: u32 = 30
 const NEW_SHORTCUT: u32 = 31
@@ -35,7 +38,6 @@ const COPY_PATH: u32 = 59
 const PROPERTIES: u32 = 60
 const DELETE_FOREVER: u32 = 62
 const EMPTY_BIN: u32 = 63
-const SHARE: u32 = 64
 const COPY_LAYOUT: u32 = 7
 
 // Which of other programs' menu entries to add, as numbered in `win/menu.inc`.
@@ -61,6 +63,14 @@ fn submenu(label: str, glyph: u32) needs { Win32 } {
 
 fn checked(on: bool) -> u32 { if on { CHECKED } else { 0 } }
 
+/// "Deshacer eliminar" and the like; nothing when there is no such change.
+fn history_item(id: u32, redo: u32, hint: str, glyph: u32) needs { Win32 } {
+    let buf = Vec.filled(256, 0u8)
+    let n = Win32.history(redo, mut buf)
+    if n == 0 { return }
+    item(id, std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "", hint, glyph, 0)
+}
+
 /// Shows the menu for the empty desktop and returns the chosen command, or 0.
 fn background_menu(s: Settings, can_paste: bool) -> u32 needs { Win32 } {
     Win32.menu_begin()
@@ -84,6 +94,10 @@ fn background_menu(s: Settings, can_paste: bool) -> u32 needs { Win32 } {
     Win32.menu_close()
     item(REFRESH, "Actualizar", "F5", 0xE72C, 0)
     Win32.menu_separator()
+    if can_paste { item(PASTE_LINK, "Pegar acceso directo", "", 0xE71B, 0) }
+    history_item(UNDO, 0, "Ctrl+Z", 0xE7A7)
+    history_item(REDO, 1, "Ctrl+Y", 0xE7A6)
+    Win32.menu_separator()
     submenu("Nuevo", 0xE710)
     item(NEW_FOLDER, "Carpeta", "", 0xE8B7, 0)
     item(NEW_SHORTCUT, "Acceso directo", "", 0xE71B, 0)
@@ -97,22 +111,13 @@ fn background_menu(s: Settings, can_paste: bool) -> u32 needs { Win32 } {
     Win32.menu_show(EXT_BACKGROUND)
 }
 
-/// Which buttons of the selection's menu work.
-@derive(Copy)
-struct Allowed {
-    paste: bool
-    share: bool
-}
-
 /// Shows the menu for the selected icons and returns the chosen command, or 0.
-fn item_menu(can: Allowed) -> u32 needs { Win32 } {
-    let share: u32 = if can.share { BAR } else { BAR | DISABLED }
+fn item_menu(can_paste: bool) -> u32 needs { Win32 } {
     Win32.menu_begin()
     item(CUT, "Cortar", "", 0xE8C6, BAR)
     item(COPY, "Copiar", "", 0xE8C8, BAR)
-    if can.paste { item(PASTE_INTO, "Pegar", "", 0xE77F, BAR) }
+    if can_paste { item(PASTE_INTO, "Pegar", "", 0xE77F, BAR) }
     item(RENAME, "Renombrar", "", 0xE8AC, BAR)
-    item(SHARE, "Compartir", "", 0xE72D, share)
     item(DELETE, "Eliminar", "", 0xE74D, BAR)
     item(OPEN, "Abrir", "Entrar", 0xE8E5, 0)
     item(OPEN_WITH, "Abrir con...", "", 0xE7AC, 0)

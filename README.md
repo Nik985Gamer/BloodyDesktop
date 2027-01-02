@@ -13,7 +13,8 @@ Dibuja con GDI (sin GPU ni librería `ui`) para gastar poca memoria. La lógica 
 - Arrastrar mueve todo lo seleccionado; los iconos que estorban pasan a las casillas que quedan libres.
 - La cuadrícula ocupa todo el ancho y alto disponibles.
 - Menú contextual (clic derecho, `Mayús+F10`) como el de Windows 11: Ver, Ordenar por, Actualizar, Pegar, Nuevo, ajustes, Terminal y, sobre un icono, Cortar, Copiar, Cambiar nombre, Eliminar, Abrir con, administrador, ubicación, ZIP, ruta y Propiedades.
-- Cortar, copiar, pegar, renombrar, compartir y eliminar son botones en la parte del menú más cercana al puntero.
+- Cortar, copiar, pegar, renombrar y eliminar son botones en la parte del menú más cercana al puntero.
+- **Deshacer** (Ctrl+Z) y **Rehacer** (Ctrl+Y) para eliminar, cambiar nombre, mover, copiar, crear y pegar accesos directos hechos desde BloodyDesktop.
 - **Abrir con** lista las aplicaciones recomendadas para el tipo de archivo.
 - **Extensiones de aplicaciones** agrupa las entradas de otros programas, clásicas y de Windows 11. Se cargan en un proceso aparte que se cierra después.
 - Iconos especiales (Papelera, Este equipo, Red...) según tu configuración de Windows.
@@ -81,5 +82,6 @@ Después cierra sesión. Si la pantalla se queda vacía, ejecuta `explorer.exe` 
 | `menu.blood` | Opciones del menú contextual |
 | `win32.blood`, `win/shell.c` | Ventana Win32: pintado, iconos, ratón y fondo |
 | `win/apps.inc` | Lista "Abrir con" y comandos de aplicaciones empaquetadas |
+| `win/history.inc` | Deshacer y rehacer |
 | `win/menu.inc` | Dibujo del menú, extensiones y operaciones de archivos |
 | `win/windows.inc` | Iconos especiales y distribución del escritorio de Windows |

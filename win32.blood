@@ -36,6 +36,12 @@ pub extern service Win32 {
     fn rename_text(mut out: [u8]) -> u32 = "bd_win_rename_text"
     fn move_file(from: [u8], to: [u8]) -> bool = "bd_win_move_file"
 
+    // Undo and redo.
+    fn history(redo: u32, mut out: [u8]) -> u32 = "bd_win_history"
+    /// The renames of the last undo or redo, as "from\tto" lines.
+    fn moves(mut out: [u8]) -> u32 = "bd_win_moves"
+    fn record_new(path: [u8]) = "bd_win_record_new"
+
     // The original Windows desktop.
     fn desktop_icon_enabled(clsid: [u8]) -> bool = "bd_win_desktop_icon_enabled"
     fn display_name(path: [u8], mut out: [u8]) -> u32 = "bd_win_display_name"

@@ -21,10 +21,10 @@
 
 enum { EV_QUIT, EV_OPEN, EV_DROP, EV_BUTTON, EV_LAYOUT, EV_MENU, EV_RENAMED, EV_COMMAND };
 // Command ids, as numbered in menu.blood.
-enum { CMD_REFRESH = 20, CMD_PASTE = 21, CMD_PASTE_INTO = 23, CMD_TERMINAL = 42,
+enum { CMD_REFRESH = 20, CMD_PASTE = 21, CMD_PASTE_LINK = 22, CMD_UNDO = 24, CMD_REDO = 25, CMD_PASTE_INTO = 23, CMD_TERMINAL = 42,
        CMD_OPEN_WITH = 51, CMD_RUN_AS_ADMIN = 52, CMD_OPEN_LOCATION = 53,
        CMD_CUT = 54, CMD_COPY = 55, CMD_RENAME = 56, CMD_DELETE = 57, CMD_COMPRESS = 58,
-       CMD_COPY_PATH = 59, CMD_PROPERTIES = 60, CMD_DELETE_FOREVER = 62, CMD_EMPTY_BIN = 63, CMD_SHARE = 64 };
+       CMD_COPY_PATH = 59, CMD_PROPERTIES = 60, CMD_DELETE_FOREVER = 62, CMD_EMPTY_BIN = 63 };
 enum { WM_FILES_CHANGED = WM_APP + 1, WM_RENAME_DONE = WM_APP + 2, RELOAD_TIMER = 3, TRIM_TIMER = 4 };
 enum { IDLE_TIMER = 1, CLOCK_TIMER = 2, BAR_H = 40, BUTTONS = 4, MAX_EVENTS = 16 };
 enum { TILE_W = 320, TILE_H = 192 };  // the only paint buffer, whatever is repainted
@@ -641,6 +641,8 @@ static void key_down(WPARAM key) {
         if (key == 'C') command(shift ? CMD_COPY_PATH : CMD_COPY);
         if (key == 'X') command(CMD_CUT);
         if (key == 'V') command(CMD_PASTE);
+        if (key == 'Z') command(shift ? CMD_REDO : CMD_UNDO);
+        if (key == 'Y') command(CMD_REDO);
     } else if (key == VK_DELETE) {
         command(shift ? CMD_DELETE_FOREVER : CMD_DELETE);
     } else if (key == VK_F2) {

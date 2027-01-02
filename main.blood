@@ -267,6 +267,29 @@ fn find_item(items: [Item], path: str) -> u64 {
     items.len
 }
 
+fn save_positions(file: str, places: Map<str, Cell>) needs { std.sys.Fs, std.sys.Stdio } {
+    let text = ""
+    places.for_each({ p, c => text.push("${c.col} ${c.row}\t$p\n") })
+    save(file, text)
+}
+
+/// An undone or redone rename keeps the icon's place.
+fn keep_places(files: Files) needs { Win32, std.sys.Fs, std.sys.Stdio } {
+    let buf = Vec.filled(32768, 0u8)
+    let n = Win32.moves(mut buf)
+    if n == 0 { return }
+    let moves = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+    for file in [files.cells.clone(), files.free.clone()] {
+        let places = parse_positions(read_or_empty(file))
+        for line in moves.lines() {
+            let parts = line.split("\t")
+            if parts.len() != 2 { continue }
+            if places.lookup(parts[0]) is .Some(at) { places.insert(parts[1].clone(), at) }
+        }
+        save_positions(file, places)
+    }
+}
+
 /// Creates a folder or file where the menu was opened and starts renaming it.
 fn create_new(mut d: Desktop, id: u32, at: Cell, files: Files) needs { Win32, std.sys.Fs, std.sys.Stdio } {
     let dir = desktop_dir(0)
@@ -290,11 +313,13 @@ fn create_new(mut d: Desktop, id: u32, at: Cell, files: Files) needs { Win32, st
         path = unused_path(dir, "Nuevo acceso directo", ".lnk")
         save(path, "")
     }
+    if id != NEW_SHORTCUT {
+        let made = std.bytes.of_str(path)
+        Win32.record_new(made)
+    }
     let saved = parse_positions(read_or_empty(files.cells))
     saved.insert(path.clone(), d.grid.cell_at(at.col.to_i32(), at.row.to_i32()))
-    let text = ""
-    saved.for_each({ p, c => text.push("${c.col} ${c.row}\t$p\n") })
-    save(files.cells, text)
+    save_positions(files.cells, saved)
     reload(mut d, files)
     if id == NEW_SHORTCUT {
         let bytes = std.bytes.of_str(path)
@@ -361,25 +386,27 @@ fn run_command(mut d: Desktop, id: u32, target: u64, at: Cell, files: Files) nee
         }
     }
     if id == RENAME && target < d.items.len() { Win32.rename_begin(target.to_u32()) }
+    if id == UNDO || id == REDO {
+        Win32.command(id)
+        keep_places(files)
+    }
     // The rest is Windows' own work on the selection.
-    if id == PASTE || id == PASTE_INTO || id == TERMINAL || id == EMPTY_BIN
+    if id == PASTE || id == PASTE_INTO || id == PASTE_LINK || id == TERMINAL || id == EMPTY_BIN
         || id == OPEN_WITH || id == RUN_AS_ADMIN || id == OPEN_LOCATION || id == CUT || id == COPY
         || id == DELETE || id == DELETE_FOREVER || id == COMPRESS || id == COPY_PATH || id == PROPERTIES {
         Win32.command(id)
     }
 }
 
-/// The menu of the selected files. Paste needs one folder; sharing needs only files.
+/// The menu of the selected files. Paste needs one folder.
 fn selection_menu(items: [Item], target: u64) -> u32 needs { Win32 } {
     let count: u64 = 0
-    let only_files = true
     for i in 0..items.len {
         if !Win32.selected(i.to_u32()) { continue }
         count += 1
-        if items[i].folder || items[i].special { only_files = false }
     }
     let folder = target < items.len && items[target].folder && count == 1
-    item_menu(Allowed { paste: folder && Win32.can_paste(), share: only_files })
+    item_menu(folder && Win32.can_paste())
 }
 
 /// `%APPDATA%\BloodyDesktop`, creating the folder.
