@@ -97,7 +97,6 @@ fn background_menu(s: Settings, can_paste: bool) -> u32 needs { Win32 } {
     if can_paste { item(PASTE_LINK, "Pegar acceso directo", "", 0xE71B, 0) }
     history_item(UNDO, 0, "Ctrl+Z", 0xE7A7)
     history_item(REDO, 1, "Ctrl+Y", 0xE7A6)
-    Win32.menu_separator()
     submenu("Nuevo", 0xE710)
     item(NEW_FOLDER, "Carpeta", "", 0xE8B7, 0)
     item(NEW_SHORTCUT, "Acceso directo", "", 0xE71B, 0)
