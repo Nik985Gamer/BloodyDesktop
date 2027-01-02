@@ -408,7 +408,7 @@ fn selection_menu(items: [Item], target: u64) -> u32 needs { Win32 } {
     let one = target < items.len && count == 1
     item_menu(Allowed {
         paste: one && items[target].folder && Win32.can_paste(),
-        admin: one && Win32.runs_as_admin(target.to_u32()),
+        admin: one && !items[target].folder && Win32.runs_as_admin(target.to_u32()),
     })
 }
 

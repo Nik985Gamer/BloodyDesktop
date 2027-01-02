@@ -682,6 +682,9 @@ static void helper_main(const wchar_t *name) {
     if (head && items) add_packaged(items, file, background, group);
     if (head) add_code(group);
     if (entry_count == group + 1) entry_count = before;  // nothing to show
+    for (int i = 0; i < entry_count; i++)
+        if (!entries[i].separator && (entries[i].id >= EXT_FIRST || (entries[i].sub && i > group)))
+            keep_icon(&entries[i]);
 
     InterlockedExchange(&ask->shown, 1);
     ShowWindow(owner, SW_SHOW);  // it has no size; Windows needs it to close the menu properly

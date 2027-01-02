@@ -20,6 +20,7 @@ static bool unwanted(const wchar_t *label) {
     // Whole names only: "Abrir con Code" stays.
     static const wchar_t *names[] = {
         L"Abrir con", L"Open with", L"Abrir en Terminal", L"Open in Terminal",
+        L"Ejecutar como administrador", L"Run as administrator",
     };
     size_t len = wcslen(label);
     while (len && (label[len - 1] == L'.' || label[len - 1] == L'\x2026')) len--;
@@ -332,4 +333,82 @@ static void open_in_code(const wchar_t *paths, bool one) {
         if (one) break;
     }
     ShellExecuteW(NULL, NULL, code_exe, args, NULL, SW_SHOWNORMAL);
+}
+
+// ---- our own copy of every icon --------------------------------------------
+
+// A program's icon drawn over one solid colour.
+static bool draw_over(const struct entry *e, int size, uint32_t color, uint32_t *out) {
+    BITMAPINFO format = { .bmiHeader = { sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB, 0, 0, 0, 0, 0 } };
+    uint32_t *pixels = NULL;
+    HBITMAP canvas = CreateDIBSection(NULL, &format, DIB_RGB_COLORS, (void **)&pixels, NULL, 0);
+    if (canvas == NULL) return false;
+    for (int i = 0; i < size * size; i++) pixels[i] = color;
+    HDC dc = CreateCompatibleDC(NULL), source = CreateCompatibleDC(NULL);
+    HGDIOBJ old = SelectObject(dc, canvas);
+    bool drawn = false;
+    BITMAP b;
+    if (e->icon) {
+        drawn = DrawIconEx(dc, 0, 0, e->icon, size, size, 0, NULL, DI_NORMAL);
+    } else if (e->bitmap && GetObjectW(e->bitmap, sizeof b, &b)) {
+        HGDIOBJ before = SelectObject(source, e->bitmap);
+        BLENDFUNCTION f = { AC_SRC_OVER, 0, 255, b.bmBitsPixel == 32 ? AC_SRC_ALPHA : 0 };
+        drawn = before && AlphaBlend(dc, 0, 0, size, size, source, 0, 0, b.bmWidth, abs(b.bmHeight), f);
+        if (before) SelectObject(source, before);
+    }
+    GdiFlush();
+    memcpy(out, pixels, (size_t)size * size * 4);
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    DeleteDC(source);
+    DeleteObject(canvas);
+    return drawn;
+}
+
+static bool icon_file(const wchar_t *label, int size, wchar_t *path, size_t room) {
+    PWSTR local = NULL;
+    if (FAILED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &local))) return false;
+    uint32_t hash = 2166136261u;  // FNV-1a
+    for (const wchar_t *c = label; *c; c++) hash = (hash ^ *c) * 16777619u;
+    swprintf(path, room, L"%ls\\BloodyDesktop", local);
+    CreateDirectoryW(path, NULL);
+    wcscat(path, L"\\icons");
+    CreateDirectoryW(path, NULL);
+    swprintf(path + wcslen(path), room - wcslen(path), L"\\%08x-%d.bin", (unsigned)hash, size);
+    CoTaskMemFree(local);
+    return true;
+}
+
+// Programs hand over icons that may be freed, filled late or left empty. Each one is
+// copied at once and saved; when one fails to arrive, the saved copy is shown.
+static void keep_icon(struct entry *e) {
+    int size = scaled(16);
+    if (size <= 0 || size > 64) return;
+    static uint32_t black[64 * 64], white[64 * 64];
+    size_t bytes = (size_t)size * size * 4;
+    bool visible = false;
+    if ((e->icon || e->bitmap) && draw_over(e, size, 0, black) && draw_over(e, size, 0x00FFFFFF, white)) {
+        // How much of the background shows through gives the transparency.
+        for (int i = 0; i < size * size; i++) {
+            int through = (int)((white[i] >> 8) & 0xFF) - (int)((black[i] >> 8) & 0xFF);
+            uint32_t alpha = (uint32_t)(255 - (through < 0 ? 0 : through));
+            black[i] = (black[i] & 0x00FFFFFF) | alpha << 24;
+            visible = visible || alpha > 16;
+        }
+    }
+    e->icon = NULL;
+    e->bitmap = NULL;
+    wchar_t path[MAX_PATH + 64];
+    if (!icon_file(e->label, size, path, MAX_PATH + 64)) path[0] = L'\0';
+    FILE *file = path[0] ? _wfopen(path, visible ? L"wb" : L"rb") : NULL;
+    if (file) {
+        if (visible) fwrite(black, 1, bytes, file);
+        else visible = fread(black, 1, bytes, file) == bytes;
+        fclose(file);
+    }
+    if (!visible) return;
+    BITMAPINFO format = { .bmiHeader = { sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB, 0, 0, 0, 0, 0 } };
+    void *pixels = NULL;
+    e->bitmap = CreateDIBSection(NULL, &format, DIB_RGB_COLORS, &pixels, NULL, 0);
+    if (e->bitmap) memcpy(pixels, black, bytes);
 }
